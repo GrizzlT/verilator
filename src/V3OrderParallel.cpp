@@ -21,6 +21,8 @@
 #include "V3PchAstNoMT.h"  // VL_MT_DISABLED_CODE_UNIT
 
 #include "V3Control.h"
+#include "V3EmitV.h"
+#include "V3Error.h"
 #include "V3ExecGraph.h"
 #include "V3File.h"
 #include "V3Graph.h"
@@ -33,12 +35,17 @@
 #include "V3PairingHeap.h"
 #include "V3Scoreboard.h"
 #include "V3Stats.h"
+#include "V3String.h"
 
 #include <array>
+#include <cstdint>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 VL_DEFINE_DEBUG_FUNCTIONS;
@@ -2144,6 +2151,182 @@ static void hashGraphDebug(const V3Graph& graph, const char* debugName) {
 // collapses it into a coarse-grained graph of LogicMTask's, each
 // of which contains of set of the logic nodes from the fine-grained
 // graph.
+//
+
+struct CountTree {
+    std::unordered_map<std::string, uint64_t>& counts;
+    std::unordered_map<std::string, uint64_t>& stmt_counts;
+
+    // void operator()(AstNode* rootp, uint32_t count) const {
+    //     if (!rootp) return;
+    //     if (count == 0) return;
+    //     std::vector<AstNode*> stack;
+    //     stack.push_back(rootp);
+    //     while (!stack.empty()) {
+    //         AstNode* nodep = stack.back();
+    //         stack.pop_back();
+    //         ++counts[nodep->typeName()];
+    //         nodep->foreach([&](AstNode* childp) {
+    //                 if (VN_IS(childp, NodeStmt)) {
+    //                     stack.push_back(childp);
+    //                 }
+    //             });
+    //     }
+    // }
+
+    void operator()(AstNode* rootp) const {
+        if (!rootp) return;
+        ++counts[rootp->typeName()];
+        rootp->foreach([&](AstNode* nodep) {
+            ++counts[nodep->typeName()];
+            if (VN_IS(nodep, NodeStmt)) { ++stmt_counts[nodep->typeName()]; }
+        });
+        // rootp->foreach([&](AstNode* childp) {
+        //         if (VN_IS(childp, NodeStmt)) {
+        //             (*this)(childp, count - 1);
+        //         }
+        //     });
+    }
+};
+
+namespace {
+
+const char* varRefFillColor(const AstNode* nodep);
+
+struct AstDotExporter final {
+    using EdgeKey = std::pair<const AstNode*, const AstNode*>;
+
+    struct PairHash final {
+        size_t operator()(const EdgeKey& key) const noexcept {
+            const auto lo = reinterpret_cast<uintptr_t>(key.first);
+            const auto hi = reinterpret_cast<uintptr_t>(key.second);
+            return static_cast<size_t>(lo ^ (hi + 0x9e3779b97f4a7c15ULL + (lo << 6) + (lo >> 2)));
+        }
+    };
+
+    explicit AstDotExporter(string graphName)
+        : m_graphName(std::move(graphName)) {}
+
+    void traverseRoot(AstNode* rootp) { traverseImpl(rootp, nullptr); }
+
+    void addDependencyEdge(const AstNode* from, const AstNode* to) {
+        if (!from || !to) return;
+        registerNode(from);
+        registerNode(to);
+        const EdgeKey key{from, to};
+        if (!m_dependencyEdges.insert(key).second) return;
+        m_dependencyEdgeDefs.push_back(
+            buildEdge(m_nodeIds.at(from), m_nodeIds.at(to), "royalblue", "", 2.0F));
+    }
+
+    void writeDot(const string& filename) const {
+        if (m_nodeDefs.empty()) return;
+        const std::unique_ptr<std::ofstream> logp{V3File::new_ofstream(filename)};
+        if (logp->fail()) v3fatal("Can't write file: " << filename);
+        *logp << "digraph " << m_graphName << " {\n";
+        *logp << "\tgraph [label=\"" << m_graphName << "\", labelloc=t, labeljust=l];\n";
+        *logp << "\trankdir=LR;\n";
+        for (const string& def : m_nodeDefs) *logp << def;
+        for (const string& edge : m_parentEdgeDefs) *logp << edge;
+        for (const string& edge : m_dependencyEdgeDefs) *logp << edge;
+        *logp << "}\n";
+        logp->close();
+    }
+
+    bool hasNodes() const { return !m_nodeDefs.empty(); }
+
+private:
+    void traverseImpl(AstNode* nodep, const AstNode* parentp) {
+        if (!nodep) return;
+        const bool fresh = m_visited.insert(nodep).second;
+        registerNode(nodep);
+        if (parentp) addParentEdge(nodep, parentp);
+        if (!fresh) return;
+        traverseImpl(nodep->op1p(), nodep);
+        traverseImpl(nodep->op2p(), nodep);
+        traverseImpl(nodep->op3p(), nodep);
+        traverseImpl(nodep->op4p(), nodep);
+        traverseImpl(nodep->nextp(), parentp);
+    }
+
+    void addParentEdge(const AstNode* child, const AstNode* parent) {
+        if (!child || !parent) return;
+        const EdgeKey key{child, parent};
+        if (!m_parentEdges.insert(key).second) return;
+        registerNode(child);
+        registerNode(parent);
+        m_parentEdgeDefs.push_back(
+            buildEdge(m_nodeIds.at(child), m_nodeIds.at(parent), "gray", "dashed", 1.0F));
+    }
+
+    int registerNode(const AstNode* nodep) {
+        const auto [it, inserted] = m_nodeIds.emplace(nodep, static_cast<int>(m_nodeIds.size()));
+        if (inserted) m_nodeDefs.push_back(makeNodeDef(it->second, nodep));
+        return it->second;
+    }
+
+    string makeNodeDef(int id, const AstNode* nodep) const {
+        std::ostringstream label;
+        label << nodep->typeName();
+        if (!nodep->name().empty()) label << "\\n" << nodep->name();
+        label << "\\n" << cvtToHex(nodep);
+        if (FileLine* const flp = nodep->fileline()) label << "\\n" << flp->ascii();
+        const string text = escapeDotString(label.str());
+        std::ostringstream os;
+        const char* const fillColor = varRefFillColor(nodep);
+        os << "\tn" << id << " [label=\"" << text << "\", shape=box, fontsize=10";
+        if (fillColor) os << ", style=filled, fillcolor=\"" << fillColor << "\"";
+        os << "];\n";
+        return os.str();
+    }
+
+    string buildEdge(int from, int to, const char* color, const char* style,
+                     float penwidth) const {
+        std::ostringstream os;
+        os << "\tn" << from << " -> n" << to << " [color=\"" << color << "\"";
+        if (style && style[0]) os << ", style=\"" << style << "\"";
+        os << ", penwidth=" << penwidth << "];\n";
+        return os.str();
+    }
+
+    static string escapeDotString(const string& text) {
+        string out;
+        out.reserve(text.size() * 2);
+        for (char c : text) {
+            switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '\"': out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': break;
+            default: out += c;
+            }
+        }
+        return out;
+    }
+
+    const string m_graphName;
+    std::unordered_map<const AstNode*, int> m_nodeIds;
+    std::unordered_set<const AstNode*> m_visited;
+    std::unordered_set<EdgeKey, PairHash> m_parentEdges;
+    std::unordered_set<EdgeKey, PairHash> m_dependencyEdges;
+    std::vector<string> m_nodeDefs;
+    std::vector<string> m_parentEdgeDefs;
+    std::vector<string> m_dependencyEdgeDefs;
+};
+
+const char* varRefFillColor(const AstNode* nodep) {
+    if (const AstVarRef* const varrefp = VN_CAST(nodep, VarRef)) {
+        switch (varrefp->access()) {
+        case VAccess::READ: return "palegreen";
+        case VAccess::WRITE: return "salmon";
+        case VAccess::READWRITE: return "orange";
+        default: return "lightgray";
+        }
+    }
+    return nullptr;
+}
+
+}  // namespace
 
 class Partitioner final {
     // MEMBERS
@@ -2319,6 +2502,146 @@ class Partitioner final {
         // about it, in case it actually helps.  TODO: get more data and maybe
         // remove this later if it doesn't really help.
         m_mTaskGraphp->orderPreRanked();
+
+        // if (dumpGraphLevel() >= 4) {
+        {
+            const string astTag = "ordermv_ast";
+            AstDotExporter exporter(astTag);
+            std::unordered_map<const OrderMoveVertex*, AstNode*> logicRoots;
+            for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+                OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+                if (OrderLogicVertex* const logicp = mvtx.logicp()) {
+                    if (AstNode* const rootp = logicp->nodep()) {
+                        logicRoots[&mvtx] = rootp;
+                        exporter.traverseRoot(rootp);
+                    }
+                }
+            }
+            UINFO(2, "logicRoot count: " << logicRoots.size());
+            if (!logicRoots.empty()) {
+                for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+                    OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+                    const auto fromIt = logicRoots.find(&mvtx);
+                    if (fromIt == logicRoots.end()) continue;
+                    AstNode* const rootp = fromIt->second;
+                    for (const V3GraphEdge& edge : mvtx.outEdges()) {
+                        const OrderMoveVertex* const target = edge.top()->as<OrderMoveVertex>();
+                        if (!target) continue;
+                        const auto targetIt = logicRoots.find(target);
+                        if (targetIt != logicRoots.end()) {
+                            exporter.addDependencyEdge(rootp, targetIt->second);
+                            continue;
+                        }
+                        for (const V3GraphEdge& transit : target->outEdges()) {
+                            const OrderMoveVertex* const transitVtx
+                                = transit.top()->as<OrderMoveVertex>();
+                            if (!transitVtx) continue;
+                            const auto transitIt = logicRoots.find(transitVtx);
+                            if (transitIt != logicRoots.end()) {
+                                exporter.addDependencyEdge(rootp, transitIt->second);
+                            }
+                        }
+                    }
+                }
+                const string astFilename = v3Global.debugFilename(astTag) + ".dot";
+                exporter.writeDot(astFilename);
+                UINFO(2, "OrderMove AST + ordering graph dumped to " << astFilename);
+            }
+        }
+        // }
+
+        UINFO(2, endl << endl
+                      << "This is where I should be doing stuff - Hello World!" << endl
+                      << endl);
+        m_moveGraph.dumpDotFilePrefixed("_ordermt_movegraph_test");
+        {
+            UINFO(2, "\nOrderMoveGraph logic vertices (fanin/fanout + type):\n");
+
+            uint32_t preCounter = 0;
+            uint32_t stdCounter = 0;
+            uint32_t postCounter = 0;
+            uint32_t inEmptyCounter = 0;
+            uint32_t outEmptyCounter = 0;
+            // std::set<std::string> alwaysBodyNodeTypes;
+            std::unordered_map<std::string, uint64_t> alwaysBodyTypeCounts;
+            std::unordered_map<std::string, uint64_t> alwaysBodyTypeCountsStmts;
+            CountTree countTree{alwaysBodyTypeCounts, alwaysBodyTypeCountsStmts};
+
+            for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+                OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+                if (OrderLogicVertex* const lVtxp = mvtx.logicp()) {
+                    AstNode* const nodep = lVtxp->nodep();
+                    const bool noIn = mvtx.inEmpty();
+                    const bool noOut = mvtx.outEmpty();
+                    if (noIn) ++inEmptyCounter;
+                    if (noOut) ++outEmptyCounter;
+                    // UINFO(2, "  " << (noIn ? "no-fanin" : "fanin")
+                    //              << ", " << (noOut ? "no-fanout" : "fanout")
+                    //              << " : " << lVtxp->nodep()->typeName()
+                    //              << " " << lVtxp->name()
+                    //              << "\n");
+                    if (AstAlwaysPre* const prepp = VN_CAST(nodep, AlwaysPre)) {
+                        // UINFO(2, "  AstAlwaysPre @ " << prepp->fileline()->ascii() << "\n");
+                        for (AstNode* stmtp = prepp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
+                            //     UINFO(2, "    - " << stmtp->typeName() << " @ "
+                            //                     << stmtp->fileline()->ascii() << "\n");
+                            //     // V3EmitV::verilogForTree(stmtp, std::cout);
+                            //     // stmtp->dumpTree("- ");
+                            countTree(stmtp);  // all counts go into one map
+                            // ++alwaysBodyTypeCounts[stmtp->typeName()];
+                            // alwaysBodyNodeTypes.emplace(stmtp->typeName());
+                        }
+                        ++preCounter;
+                    } else if (AstAlwaysPost* const postp = VN_CAST(nodep, AlwaysPost)) {
+                        // UINFO(2, "  AstAlwaysPost @ " << postp->fileline()->ascii() << "\n");
+                        for (AstNode* stmtp = postp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
+                            //     UINFO(2, "    - " << stmtp->typeName() << " @ "
+                            //                     << stmtp->fileline()->ascii() << "\n");
+                            //     // V3EmitV::verilogForTree(stmtp, std::cout);
+                            //     // stmtp->dumpTree("- ");
+                            // alwaysBodyNodeTypes.emplace(stmtp->typeName());
+                            countTree(stmtp);
+                            // ++alwaysBodyTypeCounts[stmtp->typeName()];
+                        }
+                        ++stdCounter;
+                    } else if (AstAlways* const alwaysp = VN_CAST(nodep, Always)) {
+                        // UINFO(2, "  AstAlways @ " << alwaysp->fileline()->ascii() << "\n");
+                        for (AstNode* stmtp = alwaysp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
+                            //     UINFO(2, "    - " << stmtp->typeName() << " @ "
+                            //                     << stmtp->fileline()->ascii() << "\n");
+                            //     // V3EmitV::verilogForTree(stmtp, std::cout);
+                            //     // stmtp->dumpTree("- ");
+                            // alwaysBodyNodeTypes.emplace(stmtp->typeName());
+                            countTree(stmtp);
+                            // ++alwaysBodyTypeCounts[stmtp->typeName()];
+                        }
+                        ++postCounter;
+                    } else {
+                        UINFO(2, "  " << (noIn ? "no-fanin" : "fanin") << ", "
+                                      << (noOut ? "no-fanout" : "fanout") << " : "
+                                      << lVtxp->nodep()->typeName() << " " << lVtxp->name()
+                                      << "\n");
+                    }
+                    // UINFO(2, "");
+                }
+            }
+            // Add after the loop (before the block closes) to print:
+            UINFO(2, "\nAstAlways* body node types:\n");
+            // for (const auto& t : alwaysBodyNodeTypes) {
+            //     UINFO(2, "  " << t << "\n");
+            // }
+            for (const auto& it : alwaysBodyTypeCounts) {
+                UINFO(2, "  " << it.first << ": " << it.second);
+            }
+            UINFO(2, "\nAstAlways* body node types (statements):\n");
+            for (const auto& it : alwaysBodyTypeCountsStmts) {
+                UINFO(2, "  " << it.first << ": " << it.second);
+            }
+            UINFO(2, "AlwaysPre count: " << preCounter);
+            UINFO(2, "Always count: " << stdCounter);
+            UINFO(2, "AlwaysPost count: " << postCounter);
+            UINFO(2, "Sources: " << inEmptyCounter << ", Sinks: " << outEmptyCounter);
+        }
 
         // Merge MTask nodes together, repeatedly, until the CP budget is
         // reached.  Coarsens the graph, usually by several orders of
