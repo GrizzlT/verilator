@@ -446,6 +446,7 @@ public:
     /// Debugging
     void dump(std::ostream& os = std::cout) const VL_MT_DISABLED;
     void dumpDotFile(const string& filename, bool colorAsSubgraph) const VL_MT_DISABLED;
+    void dumpDotFile(const string& filename, bool colorAsSubgraph, std::unordered_map<const void*, std::string>* nodeFillColors) const VL_MT_DISABLED;
     void dumpDotFilePrefixed(const string& nameComment,
                              bool colorAsSubgraph = false) const VL_MT_DISABLED;
     void dumpDotFilePrefixedAlways(const string& nameComment,

@@ -50,6 +50,9 @@ PACKAGE_VERSION_STRING_CHAR
 // Define if compiled with code coverage collection
 #undef HAVE_DEV_GCOV
 
+/* Defined if KaHyPar is available */
+#undef HAVE_KAHYPAR
+
 //**********************************************************************
 //**** This file sometimes gets truncated, so check in consumers
 #define HAVE_CONFIG_PACKAGE

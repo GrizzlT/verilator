@@ -20,17 +20,20 @@
 
 #include "V3PchAstNoMT.h"  // VL_MT_DISABLED_CODE_UNIT
 
+#include "V3Ast.h"
 #include "V3Control.h"
 #include "V3EmitV.h"
 #include "V3Error.h"
 #include "V3ExecGraph.h"
 #include "V3File.h"
+#include "V3Global.h"
 #include "V3Graph.h"
 #include "V3GraphStream.h"
 #include "V3InstrCount.h"
 #include "V3List.h"
 #include "V3OrderCFuncEmitter.h"
 #include "V3OrderInternal.h"
+#include "V3OrderMoveGraph.h"
 #include "V3Os.h"
 #include "V3PairingHeap.h"
 #include "V3Scoreboard.h"
@@ -38,7 +41,9 @@
 #include "V3String.h"
 
 #include <array>
+#include <algorithm>
 #include <cstdint>
+#include <queue>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -47,6 +52,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <mtkahypar.h>
 
 VL_DEFINE_DEBUG_FUNCTIONS;
 
@@ -2192,6 +2199,7 @@ struct CountTree {
 namespace {
 
 const char* varRefFillColor(const AstNode* nodep);
+const char* nodeShape(const AstNode* nodep);
 
 struct AstDotExporter final {
     using EdgeKey = std::pair<const AstNode*, const AstNode*>;
@@ -2207,7 +2215,7 @@ struct AstDotExporter final {
     explicit AstDotExporter(string graphName)
         : m_graphName(std::move(graphName)) {}
 
-    void traverseRoot(AstNode* rootp) { traverseImpl(rootp, nullptr); }
+    void traverseRoot(AstNode* rootp) { traverseImpl(rootp, nullptr, nullptr); }
 
     void addDependencyEdge(const AstNode* from, const AstNode* to) {
         if (!from || !to) return;
@@ -2216,7 +2224,7 @@ struct AstDotExporter final {
         const EdgeKey key{from, to};
         if (!m_dependencyEdges.insert(key).second) return;
         m_dependencyEdgeDefs.push_back(
-            buildEdge(m_nodeIds.at(from), m_nodeIds.at(to), "royalblue", "", 2.0F));
+            buildEdge(m_nodeIds.at(from), m_nodeIds.at(to), "royalblue", "", 2.0F, ""));
     }
 
     void writeDot(const string& filename) const {
@@ -2225,7 +2233,7 @@ struct AstDotExporter final {
         if (logp->fail()) v3fatal("Can't write file: " << filename);
         *logp << "digraph " << m_graphName << " {\n";
         *logp << "\tgraph [label=\"" << m_graphName << "\", labelloc=t, labeljust=l];\n";
-        *logp << "\trankdir=LR;\n";
+        *logp << "\trankdir=TB;\n";
         for (const string& def : m_nodeDefs) *logp << def;
         for (const string& edge : m_parentEdgeDefs) *logp << edge;
         for (const string& edge : m_dependencyEdgeDefs) *logp << edge;
@@ -2236,27 +2244,27 @@ struct AstDotExporter final {
     bool hasNodes() const { return !m_nodeDefs.empty(); }
 
 private:
-    void traverseImpl(AstNode* nodep, const AstNode* parentp) {
+    void traverseImpl(AstNode* nodep, const AstNode* parentp, const char* operandLabel) {
         if (!nodep) return;
         const bool fresh = m_visited.insert(nodep).second;
         registerNode(nodep);
-        if (parentp) addParentEdge(nodep, parentp);
+        if (parentp) addParentEdge(nodep, parentp, operandLabel);
         if (!fresh) return;
-        traverseImpl(nodep->op1p(), nodep);
-        traverseImpl(nodep->op2p(), nodep);
-        traverseImpl(nodep->op3p(), nodep);
-        traverseImpl(nodep->op4p(), nodep);
-        traverseImpl(nodep->nextp(), parentp);
+        traverseImpl(nodep->op1p(), nodep, "op1");
+        traverseImpl(nodep->op2p(), nodep, "op2");
+        traverseImpl(nodep->op3p(), nodep, "op3");
+        traverseImpl(nodep->op4p(), nodep, "op4");
+        traverseImpl(nodep->nextp(), parentp, "next");
     }
 
-    void addParentEdge(const AstNode* child, const AstNode* parent) {
+    void addParentEdge(const AstNode* child, const AstNode* parent, const char* operandLabel) {
         if (!child || !parent) return;
         const EdgeKey key{child, parent};
         if (!m_parentEdges.insert(key).second) return;
         registerNode(child);
         registerNode(parent);
-        m_parentEdgeDefs.push_back(
-            buildEdge(m_nodeIds.at(child), m_nodeIds.at(parent), "gray", "dashed", 1.0F));
+        m_parentEdgeDefs.push_back(buildEdge(m_nodeIds.at(child), m_nodeIds.at(parent), "gray",
+                                             "dashed", 1.0F, operandLabel));
     }
 
     int registerNode(const AstNode* nodep) {
@@ -2274,17 +2282,19 @@ private:
         const string text = escapeDotString(label.str());
         std::ostringstream os;
         const char* const fillColor = varRefFillColor(nodep);
-        os << "\tn" << id << " [label=\"" << text << "\", shape=box, fontsize=10";
+        const char* const shape = nodeShape(nodep);
+        os << "\tn" << id << " [label=\"" << text << "\", shape=" << shape << ", fontsize=10";
         if (fillColor) os << ", style=filled, fillcolor=\"" << fillColor << "\"";
         os << "];\n";
         return os.str();
     }
 
-    string buildEdge(int from, int to, const char* color, const char* style,
-                     float penwidth) const {
+    string buildEdge(int from, int to, const char* color, const char* style, float penwidth,
+                     const char* label) const {
         std::ostringstream os;
         os << "\tn" << from << " -> n" << to << " [color=\"" << color << "\"";
         if (style && style[0]) os << ", style=\"" << style << "\"";
+        if (label && label[0]) os << ", label=\"" << label << "\"";
         os << ", penwidth=" << penwidth << "];\n";
         return os.str();
     }
@@ -2324,6 +2334,17 @@ const char* varRefFillColor(const AstNode* nodep) {
         }
     }
     return nullptr;
+}
+
+const char* nodeShape(const AstNode* nodep) {
+    if (VN_IS(nodep, Always) || VN_IS(nodep, AlwaysPre) || VN_IS(nodep, AlwaysPost)) {
+        return "oval";
+    }
+    return "box";
+}
+
+bool compPairSet(std::pair<uint32_t, std::unordered_set<uint32_t>> a, std::pair<uint32_t, std::unordered_set<uint32_t>> b) {
+    return a.first < b.first;
 }
 
 }  // namespace
@@ -2503,7 +2524,274 @@ class Partitioner final {
         // remove this later if it doesn't really help.
         m_mTaskGraphp->orderPreRanked();
 
-        // if (dumpGraphLevel() >= 4) {
+
+        ///////////////////////////
+        ///////////////////////////
+        ///////////////////////////
+        /// START OF THESIS CODE
+        /// ///////////////////////
+        ///////////////////////////
+        ///////////////////////////
+
+        std::unordered_set<const AstVar*> nba_reads;
+        std::unordered_set<const AstVar*> nba_writes;
+        std::unordered_set<const AstVar*> nonNbaReads;
+        std::unordered_set<const AstVar*> nonNbaWrites;
+
+        for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+            if (OrderLogicVertex* const logicp = mvtx.logicp()) {
+                if (AstNode* const rootp = logicp->nodep()) {
+                    rootp->foreach([&](AstNode* nodep) {
+                        if (AstNodeVarRef* const varref = VN_CAST(nodep, NodeVarRef)) {
+                            VAccess const access = varref->access();
+                            if (access.isRW()) {
+                               UINFO(2, "RW access found!");
+                            } else if (access.isReadOnly()) {
+                               nba_reads.emplace(varref->varp());
+                            } else if (access.isWriteOnly()) {
+                               nba_writes.emplace(varref->varp());
+                            }
+                        }
+                        if (!nodep->isPure()) {
+                            UINFO(2, "Impure node found!!" << nodep->type());
+                        }
+                    });
+                }
+            }
+        }
+        v3Global.rootp()->foreach([&](AstNode* nodep) {
+            if (AstNodeVarRef* const varref = VN_CAST(nodep, NodeVarRef)) {
+                VAccess const access = varref->access();
+                if (access.isRW()) {
+                    UINFO(2, "RW access found!");
+                }
+                if (access.isReadOrRW() && nba_writes.find(varref->varp()) != nba_writes.end()) {
+                    nonNbaReads.emplace(varref->varp());
+                }
+                if (access.isWriteOrRW() && nba_reads.find(varref->varp()) != nba_reads.end()) {
+                    nonNbaWrites.emplace(varref->varp());
+                }
+            }
+        });
+
+        UINFO(2, "NBA reads: " << nba_reads.size());
+        UINFO(2, "NBA writes: " << nba_writes.size());
+        UINFO(2, "Non-NBA reads: " << nonNbaReads.size());
+        UINFO(2, "Non-NBA writes: " << nonNbaWrites.size());
+
+        std::unordered_set<const AstVar*> nba_vars = nba_reads;
+        nba_vars.insert(nba_writes.begin(), nba_writes.end());
+
+        int fullyCloneableCount = 0;
+
+        for (const auto& nbaVar : nba_vars) {
+            if (nonNbaReads.find(nbaVar) == nonNbaReads.end() && nonNbaWrites.find(nbaVar) == nonNbaWrites.end()) {
+                fullyCloneableCount++;
+                // UINFO(2, "Fully cloneable: " << nbaVar->name());
+            }
+        }
+
+        std::unordered_set<const AstVar*> root_vars;
+        v3Global.rootp()->foreach([&](AstNode* nodep) {
+            if (AstVar* const nbaVar = VN_CAST(nodep, Var)) {
+                if (nba_vars.find(nbaVar) != nba_vars.end()) {
+                    root_vars.emplace(nbaVar);
+                }
+            }
+        });
+        UINFO(2, "Missing NBA vars in root: " << (nba_vars.size() - root_vars.size()));
+
+
+
+        UINFO(2, "Fully cloneable: " << fullyCloneableCount);
+
+
+
+
+        // Create clusters for Hypergraph!!
+
+        std::vector<OrderMoveVertex*> sinks;
+        for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+            if (mvtx.outEmpty()) {
+                sinks.emplace_back(&mvtx);
+            }
+        }
+        UINFO(2, "Making cones based on " << sinks.size() << " sink vertices");
+
+        // Clear user pointer for cluster mapping
+        m_moveGraph.userClearVertices();
+
+        // TODO: move this into the OrderMoveVertex class
+        std::vector<std::unique_ptr<std::unordered_set<uint32_t>>> clusterMappings;
+        uint32_t edge_vertex_counts = 0;
+        uint32_t coneCount = 0;
+        for (OrderMoveVertex* seed : sinks) {
+            clusterMappings.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(std::unordered_set<uint32_t>{coneCount++}));
+            seed->userp(clusterMappings.back().get());
+        }
+        UINFO(2, "Set up " << coneCount << " sink nodes");
+        GraphStreamUnordered sinkOrder{&m_moveGraph, GraphWay::REVERSE};
+        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            if (OrderLogicVertex* const logicp = mvtxp->logicp()) {
+                std::unordered_set<uint32_t>* childCluster = static_cast<std::unordered_set<uint32_t>*>(mvtxp->userp());
+                for (const V3GraphEdge& vtxVarEdge : mvtxp->inEdges()) {
+                    for (const V3GraphEdge& vtxEdge : vtxVarEdge.fromp()->inEdges()) {
+                        auto* parentVtx = static_cast<OrderMoveVertex*>(vtxEdge.fromp());
+                        if (const std::unordered_set<uint32_t>* clusterp = static_cast<std::unordered_set<uint32_t>*>(parentVtx->userp())) {
+                            bool isContained = true;
+                            for (uint32_t value : *childCluster) {
+                                if (clusterp->count(value) == 0) {
+                                    isContained = false;
+                                    break;
+                                }
+                            }
+                            if (!isContained) {
+                                bool foundCluster = false;
+                                for (auto& cluster : clusterMappings) {
+                                    isContained = true;
+                                    for (const auto& value : *childCluster) {
+                                        if (!cluster->count(value)) {
+                                            isContained = false;
+                                            break;
+                                        }
+                                    }
+                                    for (const auto& value : *clusterp) {
+                                        if (!cluster->count(value)) {
+                                            isContained = false;
+                                            break;
+                                        }
+                                    }
+                                    foundCluster = isContained;
+                                    if (isContained) {
+                                        parentVtx->userp(cluster.get());
+                                        break;
+                                    }
+                                }
+                                if (!foundCluster) {
+                                    clusterMappings.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(*clusterp));
+                                    clusterMappings.back()->insert(childCluster->begin(), childCluster->end());
+                                    edge_vertex_counts += clusterMappings.back()->size();
+                                    parentVtx->userp(clusterMappings.back().get());
+                                }
+                            }
+                        } else {
+                            parentVtx->userp(childCluster);
+                        }
+                    }
+                }
+            }
+        }
+        UINFO(2, "Computed " << coneCount << " cones with " << clusterMappings.size() << " clusters");
+
+        // Build color map for visualization
+        /*
+        std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2"};
+        std::unordered_map<const void*, std::string> colorMap;
+
+        GraphStreamUnordered sinkOrder2{&m_moveGraph, GraphWay::REVERSE};
+        while (const V3GraphVertex* const vtxp = sinkOrder2.nextp()) {
+            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            if (const OrderLogicVertex* const logicp = mvtxp->logicp()) {
+                uint32_t clusterCounter = 0;
+                for (auto& it : clusterMappings) {
+                    if (it.get() == mvtxp->userp()) {
+                        colorMap.emplace((void*)mvtxp, colors[clusterCounter]);
+                        break;
+                    }
+                    clusterCounter++;
+                }
+            }
+        }
+        m_moveGraph.dumpDotFile(v3Global.debugFilename("_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
+        */
+
+        UINFO(2, "Starting on hypergraph stuff");
+
+        // Here we partition the hypergraph
+        {
+            mt_kahypar_error_t error{};
+
+            const mt_kahypar_partition_id_t k = std::min(((int)coneCount), v3Global.opt.threads());
+            UINFO(2, "Splitting into " << k << " blocks (" << (clusterMappings.size() - sinks.size()) << " hyperedges)");
+
+            // Initialize
+            mt_kahypar_initialize(
+                    std::thread::hardware_concurrency() /* use all available cores */,
+                    true /* activate interleaved NUMA allocation policy */ );
+            mt_kahypar_context_t* context = mt_kahypar_context_from_preset(DEFAULT);
+
+            const double imbalance = 0.3;
+            // In the following, we partition a hypergraph into two blocks
+            // with an allowed imbalance of 3% and optimize the connective metric (KM1)
+            mt_kahypar_set_partitioning_parameters(context,
+              k /* number of blocks */, imbalance /* imbalance parameter */,
+              KM1 /* objective function */);
+
+            mt_kahypar_set_seed(42 /* seed */);
+
+            // Enable logging
+            mt_kahypar_status_t status =
+            mt_kahypar_set_context_parameter(context, VERBOSE, "1", &error);
+            UASSERT(status == SUCCESS, "Could not enable kahypar logging: " << error.msg);
+
+            const mt_kahypar_hypernode_id_t num_vertices = sinks.size();
+            const mt_kahypar_hyperedge_id_t num_edges = clusterMappings.size() - sinks.size();
+
+            std::unique_ptr<mt_kahypar_hyperedge_weight_t[]> hyperedge_weights = std::make_unique<mt_kahypar_hyperedge_weight_t[]>(num_edges);
+
+            // assign edge weights
+
+            std::unique_ptr<size_t[]> hyperedge_indices = std::make_unique<size_t[]>(num_edges + 1);
+            hyperedge_indices[0] = 0;
+            std::unique_ptr<mt_kahypar_hypernode_id_t[]> hyperedges = std::make_unique<mt_kahypar_hypernode_id_t[]>(edge_vertex_counts);
+
+            uint32_t edge_index_counter = 0;
+            uint32_t edge = 0;
+            for (auto it = std::next(clusterMappings.begin(), coneCount); it != clusterMappings.end(); ++it) {
+                for (auto clusterIdx : *(*it).get()) {
+                    hyperedges[edge_index_counter] = clusterIdx;
+                    ++edge_index_counter;
+                }
+                hyperedge_indices[++edge] = edge_index_counter;
+            }
+            UINFO(2, "Ended at edge " << edge);
+
+            // assign edge indices
+            // assign edges
+
+            mt_kahypar_hypergraph_t hypergraph = mt_kahypar_create_hypergraph(
+                    context, num_vertices, num_edges,
+                    hyperedge_indices.get(), hyperedges.get(),
+                    nullptr /* edge weights */, nullptr /* vertex weights */, &error);
+            UASSERT(hypergraph.hypergraph != nullptr, "Could not create hypergraph" << error.msg);
+
+            mt_kahypar_partitioned_hypergraph_t partitioned_hg = mt_kahypar_partition(hypergraph, context, &error);
+            UASSERT(partitioned_hg.partitioned_hg != nullptr, "Could not partition hypergraph" << error.msg);
+
+            auto partition = std::make_unique<mt_kahypar_partition_id_t[]>(mt_kahypar_num_hypernodes(hypergraph));
+            mt_kahypar_get_partition(partitioned_hg, partition.get());
+
+            // Iterate over all edges
+            // for (mt_kahypar_hyperedge_id_t edge = 0; edge < mt_kahypar_num_hyperedges(hypergraph); ++edge) {
+            //     if (mt_kahypar_connectivity(partitioned_hg, edge) > 1) {
+            //         UINFO(2, "KAHYPAR:  " << edge << " is cut");
+            //     }
+            // }
+
+
+            mt_kahypar_free_context(context);
+            mt_kahypar_free_hypergraph(hypergraph);
+            mt_kahypar_free_partitioned_hypergraph(partitioned_hg);
+        }
+
+
+
+
+
+
         {
             const string astTag = "ordermv_ast";
             AstDotExporter exporter(astTag);
@@ -2548,7 +2836,6 @@ class Partitioner final {
                 UINFO(2, "OrderMove AST + ordering graph dumped to " << astFilename);
             }
         }
-        // }
 
         UINFO(2, endl << endl
                       << "This is where I should be doing stuff - Hello World!" << endl
@@ -2642,6 +2929,14 @@ class Partitioner final {
             UINFO(2, "AlwaysPost count: " << postCounter);
             UINFO(2, "Sources: " << inEmptyCounter << ", Sinks: " << outEmptyCounter);
         }
+
+        ///////////////////////////
+        ///////////////////////////
+        ///////////////////////////
+        /// END OF THESIS CODE
+        /// ///////////////////////
+        ///////////////////////////
+        ///////////////////////////
 
         // Merge MTask nodes together, repeatedly, until the CP budget is
         // reached.  Coarsens the graph, usually by several orders of
@@ -2816,6 +3111,8 @@ AstNodeStmt* V3Order::createParallel(const OrderGraph& orderGraph, OrderMoveGrap
             new V3GraphEdge{depGraphp, logicMTaskToExecMTask.at(fromp), execMTaskp, 1};
         }
     }
+
+    UINFO(3, "DONE WITH LOGIC to EXEC mtask STUFF");
 
     // Delete the remaining variable vertices
     for (V3GraphVertex* const vtxp : moveGraph.vertices().unlinkable()) {

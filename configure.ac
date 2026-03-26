@@ -169,18 +169,154 @@ AC_MSG_CHECKING(for SMT solver)
 AC_ARG_WITH([solver],
               [AS_HELP_STRING([--with-solver='z3 --in'],
                               [set default SMT solver for constrained randomization])],
-              [CFG_WITH_SOLVER="${withval}"],
-              [CFG_WITH_SOLVER=no
-               if test "x$HAVE_Z3" = "xyes"; then
-                CFG_WITH_SOLVER="z3 --in"
-               elif test "x$HAVE_CVC5" = "xyes"; then
-                CFG_WITH_SOLVER="cvc5 --incremental"
-               elif test "x$HAVE_CVC4" = "xyes"; then
-                CFG_WITH_SOLVER="cvc4 --lang=smt2 --incremental"
-               fi]
-              )
+               [CFG_WITH_SOLVER="${withval}"],
+               [CFG_WITH_SOLVER=no
+                if test "x$HAVE_Z3" = "xyes"; then
+                 CFG_WITH_SOLVER="z3 --in"
+                elif test "x$HAVE_CVC5" = "xyes"; then
+                 CFG_WITH_SOLVER="cvc5 --incremental"
+                elif test "x$HAVE_CVC4" = "xyes"; then
+                 CFG_WITH_SOLVER="cvc4 --lang=smt2 --incremental"
+                fi]
+               )
 AC_SUBST(CFG_WITH_SOLVER)
 AC_MSG_RESULT($CFG_WITH_SOLVER)
+
+AC_CHECK_PROG(CMAKE,cmake,cmake)
+
+AC_ARG_WITH([kahypar],
+               [AS_HELP_STRING([--with-kahypar[=DIR|system]],
+                               [enable the KaHyPar hypergraph partitioning library (DIR builds from source; default auto-detects)])],
+               [CFG_WITH_KAHYPAR="${withval}"],
+               [CFG_WITH_KAHYPAR=auto])
+
+if test "x$CFG_WITH_KAHYPAR" = "xauto" && test "x$KAHYPAR_ROOT" != "x" ; then
+  CFG_WITH_KAHYPAR="$KAHYPAR_ROOT"
+fi
+
+KAHYPAR_CFLAGS=""
+KAHYPAR_LDFLAGS=""
+KAHYPAR_LDLIBS=""
+KAHYPAR_INCLUDEDIR=""
+KAHYPAR_FOUND=no
+
+case "$CFG_WITH_KAHYPAR" in
+  no|No|NO|"")
+    CFG_WITH_KAHYPAR=no
+    ;;
+  system|System|SYSTEM)
+    CFG_WITH_KAHYPAR=system
+    ;;
+  auto|Auto|AUTO)
+    CFG_WITH_KAHYPAR=auto
+    ;;
+  *)
+    if test -d "$CFG_WITH_KAHYPAR" ; then
+      KAHYPAR_SOURCE_DIR="$CFG_WITH_KAHYPAR"
+      CFG_WITH_KAHYPAR=dir
+    else
+      AC_MSG_ERROR([KaHyPar source directory '$CFG_WITH_KAHYPAR' not found])
+    fi
+    ;;
+esac
+
+add_pkgconfig_path() {
+  local dir
+  for dir in "$@"; do
+    if test -d "$dir" ; then
+      if test "x$PKG_CONFIG_PATH" = "x" ; then
+        PKG_CONFIG_PATH="$dir"
+      else
+        PKG_CONFIG_PATH="$dir:$PKG_CONFIG_PATH"
+      fi
+    fi
+  done
+  if test "x$PKG_CONFIG_PATH" != "x" ; then
+    export PKG_CONFIG_PATH
+  fi
+}
+
+build_kahypar_from_source() {
+  local srcdir="$1"
+  local builddir="${srcdir}/verilator-kahypar-build"
+  local installdir="${builddir}/install"
+
+  if test "x$CMAKE" = "x" ; then
+    AC_MSG_ERROR([KaHyPar build requires cmake but it was not found])
+  fi
+  AC_MSG_CHECKING([KaHyPar build from $srcdir])
+  mkdir -p "$builddir"
+  if ! "$CMAKE" -S "$srcdir" -B "$builddir" --preset=default -DCMAKE_INSTALL_PREFIX="$installdir" ; then
+    AC_MSG_ERROR([cmake configuration for KaHyPar failed])
+  fi
+  if ! "$CMAKE" --build "$builddir" --parallel 4 ; then
+    AC_MSG_ERROR([building KaHyPar failed])
+  fi
+  if ! "$CMAKE" --install "$builddir" ; then
+    AC_MSG_ERROR([installing KaHyPar failed])
+  fi
+  add_pkgconfig_path "${installdir}/lib64/pkgconfig"
+}
+
+if test "$CFG_WITH_KAHYPAR" = "dir" ; then
+  build_kahypar_from_source "$KAHYPAR_SOURCE_DIR"
+fi
+
+if test "$CFG_WITH_KAHYPAR" != "no" ; then
+  AC_MSG_RESULT([Testing for path... $PKG_CONFIG_PATH])
+  PKG_PROG_PKG_CONFIG
+  PKG_CHECK_MODULES([LIBKAHYPAR], [mtkahypar >= 1.5.3],
+    [KAHYPAR_FOUND=yes
+     KAHYPAR_CFLAGS="$LIBKAHYPAR_CFLAGS"
+     KAHYPAR_LDFLAGS=""
+     KAHYPAR_LDLIBS=""
+     for lib in $LIBKAHYPAR_LIBS; do
+       case "$lib" in
+         -l*)
+           if test "x$KAHYPAR_LDLIBS" = "x" ; then
+             KAHYPAR_LDLIBS="$lib"
+           else
+             KAHYPAR_LDLIBS="$KAHYPAR_LDLIBS $lib"
+           fi
+           ;;
+         *)
+           if test "x$KAHYPAR_LDFLAGS" = "x" ; then
+             KAHYPAR_LDFLAGS="$lib"
+           else
+             KAHYPAR_LDFLAGS="$KAHYPAR_LDFLAGS $lib"
+           fi
+           ;;
+       esac
+     done],
+    [KAHYPAR_FOUND=no])
+  if test "$CFG_WITH_KAHYPAR" = "system" && test "$KAHYPAR_FOUND" != "yes" ; then
+    AC_MSG_ERROR([KaHyPar pkg-config entry libkahypar.pc not found; install KaHyPar or set PKG_CONFIG_PATH])
+  fi
+fi
+
+# if test "$KAHYPAR_FOUND" = "yes" ; then
+#   AC_DEFINE([HAVE_KAHYPAR],[1],[Defined if KaHyPar is available])
+#   if test "x$KAHYPAR_CFLAGS" != "x" ; then
+#     CPPFLAGS="$CPPFLAGS $KAHYPAR_CFLAGS"
+#   fi
+#   if test "x$KAHYPAR_LDFLAGS" != "x" ; then
+#     LDFLAGS="$LDFLAGS $KAHYPAR_LDFLAGS"
+#   fi
+#   if test "x$KAHYPAR_LDLIBS" != "x" ; then
+#     LIBS="$LIBS $KAHYPAR_LDLIBS"
+#   fi
+# fi
+
+CFG_KAHYPAR_CFLAGS="$KAHYPAR_CFLAGS"
+CFG_KAHYPAR_LDFLAGS="$KAHYPAR_LDFLAGS"
+CFG_KAHYPAR_LDLIBS="$KAHYPAR_LDLIBS"
+AC_SUBST(CFG_KAHYPAR_CFLAGS)
+AC_SUBST(CFG_KAHYPAR_LDFLAGS)
+AC_SUBST(CFG_KAHYPAR_LDLIBS)
+
+AC_MSG_RESULT([Testing for LDFLAGS... $CFG_KAHYPAR_LDFLAGS])
+
+
 
 ######################################################################
 ## Compiler checks

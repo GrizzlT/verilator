@@ -282,6 +282,10 @@ void V3Graph::dumpDotFilePrefixedAlways(const string& nameComment, bool colorAsS
 }
 
 void V3Graph::dumpDotFile(const string& filename, bool colorAsSubgraph) const {
+    dumpDotFile(filename, colorAsSubgraph, nullptr);
+}
+
+void V3Graph::dumpDotFile(const string& filename, bool colorAsSubgraph, std::unordered_map<const void*, std::string>* nodeFillColors) const {
     // This generates a file used by graphviz, https://www.graphviz.org
     // "hardcoded" parameters:
     const std::unique_ptr<std::ofstream> logp{V3File::new_ofstream(filename)};
@@ -337,6 +341,12 @@ void V3Graph::dumpDotFile(const string& filename, bool colorAsSubgraph) const {
         if (vertexp->color()) *logp << "\\n c" << vertexp->color();
         *logp << "\"";
         *logp << ", color=" << vertexp->dotColor();
+        if (nodeFillColors) {
+            if (auto fillColor = nodeFillColors->find(((void*)vertexp)); fillColor != nodeFillColors->end()) {
+                *logp << ", fillcolor=" << fillColor->second;
+                *logp << ", style=\"filled\"";
+            }
+        }
         if (vertexp->dotStyle() != "") *logp << ", style=" << vertexp->dotStyle();
         if (vertexp->dotShape() != "") *logp << ", shape=" << vertexp->dotShape();
         *logp << "];\n";
