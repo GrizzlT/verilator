@@ -59,6 +59,7 @@ CFG_WITH_DEFENV = @CFG_WITH_DEFENV@
 CFG_WITH_DEV_GCOV = @CFG_WITH_DEV_GCOV@
 CFG_WITH_SOLVER = @CFG_WITH_SOLVER@
 CPPFLAGS += @CPPFLAGS@
+CPPFLAGS += @CFG_KAHYPAR_CFLAGS@
 CFLAGS += @CFLAGS@
 CXXFLAGS += @CXXFLAGS@
 LDFLAGS += @LDFLAGS@
@@ -97,7 +98,7 @@ endif
 #CCMALLOC = /usr/local/lib/ccmalloc-gcc.o -lccmalloc -ldl
 
 # -lfl not needed as Flex invoked with %nowrap option
-LIBS = $(CFG_LIBS) -lm
+LIBS = $(CFG_LIBS) -lm @CFG_KAHYPAR_LDLIBS@
 
 CPPFLAGS += -DVERILATOR_INTERNAL_
 CPPFLAGS += -MMD
@@ -110,7 +111,9 @@ ifeq ($(CFG_WITH_CCWARN),yes)  # Local... Else don't burden users
 else
   CPPFLAGS += $(CFG_CXXFLAGS_SRC)
 endif
+CPPFLAGS += @CFG_KAHYPAR_CFLAGS@
 LDFLAGS += $(CFG_LDFLAGS_SRC)
+LDFLAGS += @CFG_KAHYPAR_LDFLAGS@
 
 CPPFLAGSWALL = $(CPPFLAGS)
 CPPFLAGSPARSER = $(CPPFLAGS) $(CFG_CXXFLAGS_PARSER)
@@ -307,6 +310,7 @@ RAW_OBJS_PCH_ASTNOMT = \
   V3OrderGraphBuilder.o \
   V3OrderMoveGraph.o \
   V3OrderParallel.o \
+  V3OrderHypergraph.o \
   V3OrderProcessDomains.o \
   V3OrderSerial.o \
   V3Param.o \
