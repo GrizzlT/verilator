@@ -31,6 +31,7 @@
 
 #include "V3EmitV.h"
 #include "V3Const.h"
+#include "V3Error.h"
 #include "V3Graph.h"
 #include "V3OrderGraph.h"
 #include "V3GraphStream.h"
@@ -40,6 +41,7 @@
 #include "V3File.h"
 #include "V3AstUserAllocator.h"
 
+#include <set>
 #include <unordered_set>
 #include <unordered_map>
 
@@ -950,11 +952,14 @@ void addLogic(std::vector<NbaLogic>& container, AstScope* scopep, AstSenTree* se
 
 class HyperMergeInfo {
     int m_partitionId;
+    bool m_isClone;
 
 public:
-    HyperMergeInfo(int partitionId)
-        : m_partitionId{partitionId} {}
-    int partitionId() const { return m_partitionId; }
+    HyperMergeInfo(int partitionId, bool isClone = false)
+        : m_partitionId{partitionId},
+          m_isClone{isClone} {}
+    int partitionId() { return m_partitionId; }
+    bool isClone() { return m_isClone; }
 };
 
 
@@ -1041,17 +1046,18 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         }
     }
 
+    std::unique_ptr<OrderGraph> orderGraph;
     std::unique_ptr<V3Hyper::OrderMoveGraph> moveGraph;
     {
         // create ordering graph in nba region
-        std::unique_ptr<OrderGraph> graph = OrderGraphBuilder::apply(nba_partition);
-        orderOrderGraph(*graph, "repcut-nba");
+        orderGraph = OrderGraphBuilder::apply(nba_partition);
+        orderOrderGraph(*orderGraph, "repcut-nba");
 
         // Assign sensitivity domains to combinational logic
-        processDomains(netlistp, *graph);
+        processDomains(netlistp, *orderGraph);
 
         V3Hyper::OrderMoveDomScope::clear();
-        moveGraph = V3Hyper::OrderMoveGraph::build(*graph);
+        moveGraph = V3Hyper::OrderMoveGraph::build(*orderGraph);
         if (dumpGraphLevel() >= 9) moveGraph->dumpDotFilePrefixed("repcut_ordermv");
     }
 
@@ -1256,27 +1262,27 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         UINFO(2, "Computed " << coneCount << " cones with " << clusterMappings.size() << " clusters");
     }
 
-    // // Build color map for visualization
-    // std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2"};
-    // std::unordered_map<const void*, std::string> colorMap;
-    //
-    // {
-    //     GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::REVERSE};
-    //     while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
-    //         auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
-    //         OrderLogicVertex* const logicp = mvtxp->logicp();
-    //         uint32_t clusterCounter = 0;
-    //         for (auto& it : clusterMappings) {
-    //             if (it.get() == mvtxp->userp()) {
-    //                 // assign color of this cluster id to the corresponding vertices
-    //                 colorMap.emplace((void*)mvtxp, colors[clusterCounter]);
-    //                 break;
-    //             }
-    //             clusterCounter++;
-    //         }
-    //     }
-    //     moveGraph->dumpDotFile(v3Global.debugFilename("repcut_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
-    // }
+    // Build color map for visualization
+    std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2"};
+    std::unordered_map<const void*, std::string> colorMap;
+
+    {
+        GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::REVERSE};
+        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            OrderLogicVertex* const logicp = mvtxp->logicp();
+            uint32_t clusterCounter = 0;
+            for (auto& it : clusterMappings) {
+                if (it.get() == mvtxp->userp()) {
+                    // assign color of this cluster id to the corresponding vertices
+                    colorMap.emplace((void*)mvtxp, colors[clusterCounter]);
+                    break;
+                }
+                clusterCounter++;
+            }
+        }
+        moveGraph->dumpDotFile(v3Global.debugFilename("repcut_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
+    }
 
     {
         uint32_t checkCounter = 0;
@@ -1386,7 +1392,7 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         const std::unordered_set<uint32_t>* cluster = static_cast<std::unordered_set<uint32_t>*>(seed->userp());
         const int partitionId = conePartitionIds[(*static_cast<std::unordered_set<uint32_t>*>(seed->userp())->begin())];
         UINFO(2, "Partition id: " << partitionId);
-        seed->userp(new HyperMergeInfo(partitionId));
+        seed->userp(new HyperMergeInfo{partitionId});
         seed->user(partitionId);
         for (V3GraphEdge& vtxEdge : seed->inEdges()) {
             vtxEdge.user(partitionId);
@@ -1397,12 +1403,15 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
     // clone vertices into partitions
     UINFO(2, "Start cloning...");
     {
-        std::unordered_set<int> partition_ids;
+        std::set<int> partition_ids;
         // iterate backwards through scheduling graph
-        // BUG: need special iterator to add vertices to the graph while iterating over it! This is not fine right now!
+        // NOTE: we mutate the graph here so new vertices will be skipped,
+        // but this is fine because this graph iterator needs to skip the
+        // cloned vertices anyways
         GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::REVERSE};
-        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+        while (const V3GraphVertex* vtxp = sinkOrder.nextp()) {
             auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            const OrderLogicVertex* logicp = mvtxp->logicp();
             // collect partition ids in output edges
             partition_ids.clear();
             for (const V3GraphEdge& vtxEdge : mvtxp->outEdges()) {
@@ -1411,23 +1420,71 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
 
             // if more than 1, clone (n - 1) times
             if (partition_ids.size() > 1) {
-                for (int i = 1; i < partition_ids.size(); ++i) {
+                UINFO(2, "Oop, Needs splitting!!");
+                if (!logicp->nodep()->isPure()) {
+                    // log impure nodes verbose!!
+                    UINFO(2, "IMPURE DETECTED ON PARTITION EDGE!");
+                } else {
+                    for (auto it = std::next(partition_ids.begin(), 1); it != partition_ids.end(); ++it) {
+                        int partitionId = *it;
+                        // deep clone AST (ignore impure nodes)
+                        UINFO(2, "About to clone!");
+                        AstNode* clonedLogic = logicp->nodep()->cloneTreePure(false);
+                        UINFO(2, "Figure out previous AstActive");
+                        AstNode* parent = logicp->nodep()->backp();
+                        while (parent && !VN_IS(parent, Active)) {
+                            parent = parent->backp();
+                        }
+                        AstActive* origActive = VN_AS(parent, Active);
+                        // TODO: replace senTrees later when propagating renaming
+                        UINFO(2, "Create new AstActive");
+                        AstActive* newActivep = new AstActive{logicp->nodep()->fileline(), "", origActive->sentreep()};
 
-                // deep clone AST (ignore impure nodes)
-                // log impure nodes verbose!!
+                        UINFO(2, "Add to tree");
+                        newActivep->addStmtsp(clonedLogic);
+                        UINFO(2, "Add to tree");
+                        logicp->scopep()->addBlocksp(newActivep);
 
-                // visit and store all variable writes in HyperMergeInfo
-                // (rename based on partition id, variable will be unique per partition)
+                        UINFO(2, "Create new OrderLogicVertex");
+                        OrderLogicVertex* newLogicVtx = new OrderLogicVertex{orderGraph.get(), logicp->scopep(), logicp->domainp(), logicp->hybridp(), clonedLogic};
+                        UINFO(2, "Create new OrderMoveVertex");
+                        OrderMoveVertex* newMoveVtx = new OrderMoveVertex{*moveGraph, newLogicVtx, newLogicVtx->domainp()};
 
-                // reroute edges based on partition
+                        // visit and store all variable writes in HyperMergeInfo
+                        // (rename based on partition id, variable will be unique per partition)
+                        UINFO(2, "Assign new HyperMergeInfo");
+                        newMoveVtx->userp(new HyperMergeInfo{partitionId, true});
 
-                // copy all input edges to this clone
+                        UINFO(2, "Rerouting edges!");
+                        // reroute edges based on partition
+                        for (V3GraphEdge* const vtxEdge : const_cast<OrderMoveVertex*>(mvtxp)->outEdges().unlinkable()) {
+                            if (vtxEdge->user() == partitionId) {
+                                vtxEdge->relinkFromp(newMoveVtx);
+                            }
+                        }
+
+                        UINFO(2, "Copying inEdges");
+                        // copy all input edges to this clone
+                        for (const V3GraphEdge& vtxEdge : mvtxp->inEdges()) {
+                            V3GraphEdge* newEdge = vtxEdge.clone(moveGraph.get(), vtxEdge.fromp(), newMoveVtx);
+                            newEdge->user(partitionId);
+                        }
+                        UINFO(2, "Done!");
+                    }
                 }
             }
 
-            // set user on edges to partition id
+            if (partition_ids.size()) {
+                const_cast<OrderMoveVertex*>(mvtxp)->userp(new HyperMergeInfo{*partition_ids.begin()});
+                // set user on edges to partition id
+                for (V3GraphEdge& vtxEdge : const_cast<OrderMoveVertex*>(mvtxp)->inEdges()) {
+                    vtxEdge.user(*partition_ids.begin());
+                }
+            }
         }
     }
+    moveGraph->dumpDotFile(v3Global.debugFilename("repcut_cloned_tree_before_renaming") + ".dot", false, &colorMap);
+    UINFO(2, moveGraph->vertices().size() << " vertices in new graph");
 
     // propagate variable renaming
     UINFO(2, "Start rename propagation");
@@ -1439,6 +1496,13 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
             // create new var or reference existing
             // create new AstSenTree or reference existing
     }
+
+    // clean up userp in OrderMoveVertex
+    // for (V3GraphVertex& vtx : moveGraph->vertices()) {
+    //     const HyperMergeInfo* infop = static_cast<HyperMergeInfo*>(vtx.userp());
+    //     VL_DO_DANGLING(delete infop, infop);
+    //     vtx.userp(nullptr);
+    // }
 
 }
 
