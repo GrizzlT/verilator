@@ -20,14 +20,20 @@
 #include "config_build.h"
 #include "verilatedos.h"
 
+#include "V3Sched.h"
+
 class AstNetlist;
 
 //============================================================================
 
+namespace V3Hyper {
+
 class V3OrderHyperGraph final {
 public:
-    static void repcut(AstNetlist* nodep) VL_MT_DISABLED;
+    static void repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logicClasses) VL_MT_DISABLED;
 };
+
+}
 
 #endif  // Guard
 

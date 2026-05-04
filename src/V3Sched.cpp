@@ -43,6 +43,7 @@
 #include "V3EmitCBase.h"
 #include "V3EmitV.h"
 #include "V3Order.h"
+#include "V3OrderHypergraph.h"
 #include "V3SenExprBuilder.h"
 #include "V3Stats.h"
 
@@ -793,6 +794,12 @@ void schedule(AstNetlist* netlistp) {
         addSizeStat("size of class: hybrid", logicClasses.m_hybrid);
         V3Stats::statsStage("sched-break-cycles");
     }
+
+
+    // Step 3.1: Duplicate work for better parallelization (currently only nba region)
+    //
+    if (v3Global.opt.mtasks()) V3Hyper::V3OrderHyperGraph::repcut(netlistp, logicClasses);
+
 
     // We pass around a single SenExprBuilder instance, as we only need one set of 'prev' variables
     // for edge/change detection in sensitivity expressions, which this keeps track of.

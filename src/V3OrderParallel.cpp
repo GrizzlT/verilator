@@ -53,8 +53,6 @@
 #include <utility>
 #include <vector>
 
-#include <mtkahypar.h>
-
 VL_DEFINE_DEBUG_FUNCTIONS;
 
 class LogicMTask;
@@ -2533,402 +2531,421 @@ class Partitioner final {
         ///////////////////////////
         ///////////////////////////
 
-        std::unordered_set<const AstVar*> nba_reads;
-        std::unordered_set<const AstVar*> nba_writes;
-        std::unordered_set<const AstVar*> nonNbaReads;
-        std::unordered_set<const AstVar*> nonNbaWrites;
-
-        for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
-            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
-            if (OrderLogicVertex* const logicp = mvtx.logicp()) {
-                if (AstNode* const rootp = logicp->nodep()) {
-                    rootp->foreach([&](AstNode* nodep) {
-                        if (AstNodeVarRef* const varref = VN_CAST(nodep, NodeVarRef)) {
-                            VAccess const access = varref->access();
-                            if (access.isRW()) {
-                               UINFO(2, "RW access found!");
-                            } else if (access.isReadOnly()) {
-                               nba_reads.emplace(varref->varp());
-                            } else if (access.isWriteOnly()) {
-                               nba_writes.emplace(varref->varp());
-                            }
-                        }
-                        if (!nodep->isPure()) {
-                            UINFO(2, "Impure node found!!" << nodep->type());
-                        }
-                    });
-                }
-            }
-        }
-        v3Global.rootp()->foreach([&](AstNode* nodep) {
-            if (AstNodeVarRef* const varref = VN_CAST(nodep, NodeVarRef)) {
-                VAccess const access = varref->access();
-                if (access.isRW()) {
-                    UINFO(2, "RW access found!");
-                }
-                if (access.isReadOrRW() && nba_writes.find(varref->varp()) != nba_writes.end()) {
-                    nonNbaReads.emplace(varref->varp());
-                }
-                if (access.isWriteOrRW() && nba_reads.find(varref->varp()) != nba_reads.end()) {
-                    nonNbaWrites.emplace(varref->varp());
-                }
-            }
-        });
-
-        UINFO(2, "NBA reads: " << nba_reads.size());
-        UINFO(2, "NBA writes: " << nba_writes.size());
-        UINFO(2, "Non-NBA reads: " << nonNbaReads.size());
-        UINFO(2, "Non-NBA writes: " << nonNbaWrites.size());
-
-        std::unordered_set<const AstVar*> nba_vars = nba_reads;
-        nba_vars.insert(nba_writes.begin(), nba_writes.end());
-
-        int fullyCloneableCount = 0;
-
-        for (const auto& nbaVar : nba_vars) {
-            if (nonNbaReads.find(nbaVar) == nonNbaReads.end() && nonNbaWrites.find(nbaVar) == nonNbaWrites.end()) {
-                fullyCloneableCount++;
-                // UINFO(2, "Fully cloneable: " << nbaVar->name());
-            }
-        }
-
-        std::unordered_set<const AstVar*> root_vars;
-        v3Global.rootp()->foreach([&](AstNode* nodep) {
-            if (AstVar* const nbaVar = VN_CAST(nodep, Var)) {
-                if (nba_vars.find(nbaVar) != nba_vars.end()) {
-                    root_vars.emplace(nbaVar);
-                }
-            }
-        });
-        UINFO(2, "Missing NBA vars in root: " << (nba_vars.size() - root_vars.size()));
-
-
-
-        UINFO(2, "Fully cloneable: " << fullyCloneableCount);
-
-
-
-
-        // Create clusters for Hypergraph!!
-
-        std::vector<OrderMoveVertex*> sinks;
-        for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
-            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
-            if (mvtx.outEmpty()) {
-                sinks.emplace_back(&mvtx);
-            }
-        }
-        UINFO(2, "Making cones based on " << sinks.size() << " sink vertices");
-
-        // Clear user pointer for cluster mapping
-        m_moveGraph.userClearVertices();
-
-        // TODO: move this into the OrderMoveVertex class
-        std::vector<std::unique_ptr<std::unordered_set<uint32_t>>> clusterMappings;
-        uint32_t edge_vertex_counts = 0;
-        uint32_t coneCount = 0;
-        for (OrderMoveVertex* seed : sinks) {
-            clusterMappings.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(std::unordered_set<uint32_t>{coneCount++}));
-            seed->userp(clusterMappings.back().get());
-        }
-        UINFO(2, "Set up " << coneCount << " sink nodes");
-        GraphStreamUnordered sinkOrder{&m_moveGraph, GraphWay::REVERSE};
-        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
-            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
-            if (OrderLogicVertex* const logicp = mvtxp->logicp()) {
-                std::unordered_set<uint32_t>* childCluster = static_cast<std::unordered_set<uint32_t>*>(mvtxp->userp());
-                for (const V3GraphEdge& vtxVarEdge : mvtxp->inEdges()) {
-                    for (const V3GraphEdge& vtxEdge : vtxVarEdge.fromp()->inEdges()) {
-                        auto* parentVtx = static_cast<OrderMoveVertex*>(vtxEdge.fromp());
-                        if (const std::unordered_set<uint32_t>* clusterp = static_cast<std::unordered_set<uint32_t>*>(parentVtx->userp())) {
-                            bool isContained = true;
-                            for (uint32_t value : *childCluster) {
-                                if (clusterp->count(value) == 0) {
-                                    isContained = false;
-                                    break;
-                                }
-                            }
-                            if (!isContained) {
-                                bool foundCluster = false;
-                                for (auto& cluster : clusterMappings) {
-                                    isContained = true;
-                                    for (const auto& value : *childCluster) {
-                                        if (!cluster->count(value)) {
-                                            isContained = false;
-                                            break;
-                                        }
-                                    }
-                                    for (const auto& value : *clusterp) {
-                                        if (!cluster->count(value)) {
-                                            isContained = false;
-                                            break;
-                                        }
-                                    }
-                                    foundCluster = isContained;
-                                    if (isContained) {
-                                        parentVtx->userp(cluster.get());
-                                        break;
-                                    }
-                                }
-                                if (!foundCluster) {
-                                    clusterMappings.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(*clusterp));
-                                    clusterMappings.back()->insert(childCluster->begin(), childCluster->end());
-                                    edge_vertex_counts += clusterMappings.back()->size();
-                                    parentVtx->userp(clusterMappings.back().get());
-                                }
-                            }
-                        } else {
-                            parentVtx->userp(childCluster);
-                        }
-                    }
-                }
-            }
-        }
-        UINFO(2, "Computed " << coneCount << " cones with " << clusterMappings.size() << " clusters");
-
-        // Build color map for visualization
-        /*
-        std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2"};
-        std::unordered_map<const void*, std::string> colorMap;
-
-        GraphStreamUnordered sinkOrder2{&m_moveGraph, GraphWay::REVERSE};
-        while (const V3GraphVertex* const vtxp = sinkOrder2.nextp()) {
-            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
-            if (const OrderLogicVertex* const logicp = mvtxp->logicp()) {
-                uint32_t clusterCounter = 0;
-                for (auto& it : clusterMappings) {
-                    if (it.get() == mvtxp->userp()) {
-                        colorMap.emplace((void*)mvtxp, colors[clusterCounter]);
-                        break;
-                    }
-                    clusterCounter++;
-                }
-            }
-        }
-        m_moveGraph.dumpDotFile(v3Global.debugFilename("_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
-        */
-
-        UINFO(2, "Starting on hypergraph stuff");
-
-        // Here we partition the hypergraph
-        {
-            mt_kahypar_error_t error{};
-
-            const mt_kahypar_partition_id_t k = std::min(((int)coneCount), v3Global.opt.threads());
-            UINFO(2, "Splitting into " << k << " blocks (" << (clusterMappings.size() - sinks.size()) << " hyperedges)");
-
-            // Initialize
-            mt_kahypar_initialize(
-                    std::thread::hardware_concurrency() /* use all available cores */,
-                    true /* activate interleaved NUMA allocation policy */ );
-            mt_kahypar_context_t* context = mt_kahypar_context_from_preset(DEFAULT);
-
-            const double imbalance = 0.3;
-            // In the following, we partition a hypergraph into two blocks
-            // with an allowed imbalance of 3% and optimize the connective metric (KM1)
-            mt_kahypar_set_partitioning_parameters(context,
-              k /* number of blocks */, imbalance /* imbalance parameter */,
-              KM1 /* objective function */);
-
-            mt_kahypar_set_seed(42 /* seed */);
-
-            // Enable logging
-            mt_kahypar_status_t status =
-            mt_kahypar_set_context_parameter(context, VERBOSE, "1", &error);
-            UASSERT(status == SUCCESS, "Could not enable kahypar logging: " << error.msg);
-
-            const mt_kahypar_hypernode_id_t num_vertices = sinks.size();
-            const mt_kahypar_hyperedge_id_t num_edges = clusterMappings.size() - sinks.size();
-
-            std::unique_ptr<mt_kahypar_hyperedge_weight_t[]> hyperedge_weights = std::make_unique<mt_kahypar_hyperedge_weight_t[]>(num_edges);
-
-            // assign edge weights
-
-            std::unique_ptr<size_t[]> hyperedge_indices = std::make_unique<size_t[]>(num_edges + 1);
-            hyperedge_indices[0] = 0;
-            std::unique_ptr<mt_kahypar_hypernode_id_t[]> hyperedges = std::make_unique<mt_kahypar_hypernode_id_t[]>(edge_vertex_counts);
-
-            uint32_t edge_index_counter = 0;
-            uint32_t edge = 0;
-            for (auto it = std::next(clusterMappings.begin(), coneCount); it != clusterMappings.end(); ++it) {
-                for (auto clusterIdx : *(*it).get()) {
-                    hyperedges[edge_index_counter] = clusterIdx;
-                    ++edge_index_counter;
-                }
-                hyperedge_indices[++edge] = edge_index_counter;
-            }
-            UINFO(2, "Ended at edge " << edge);
-
-            // assign edge indices
-            // assign edges
-
-            mt_kahypar_hypergraph_t hypergraph = mt_kahypar_create_hypergraph(
-                    context, num_vertices, num_edges,
-                    hyperedge_indices.get(), hyperedges.get(),
-                    nullptr /* edge weights */, nullptr /* vertex weights */, &error);
-            UASSERT(hypergraph.hypergraph != nullptr, "Could not create hypergraph" << error.msg);
-
-            mt_kahypar_partitioned_hypergraph_t partitioned_hg = mt_kahypar_partition(hypergraph, context, &error);
-            UASSERT(partitioned_hg.partitioned_hg != nullptr, "Could not partition hypergraph" << error.msg);
-
-            auto partition = std::make_unique<mt_kahypar_partition_id_t[]>(mt_kahypar_num_hypernodes(hypergraph));
-            mt_kahypar_get_partition(partitioned_hg, partition.get());
-
-            // Iterate over all edges
-            // for (mt_kahypar_hyperedge_id_t edge = 0; edge < mt_kahypar_num_hyperedges(hypergraph); ++edge) {
-            //     if (mt_kahypar_connectivity(partitioned_hg, edge) > 1) {
-            //         UINFO(2, "KAHYPAR:  " << edge << " is cut");
-            //     }
-            // }
-
-
-            mt_kahypar_free_context(context);
-            mt_kahypar_free_hypergraph(hypergraph);
-            mt_kahypar_free_partitioned_hypergraph(partitioned_hg);
-        }
-
-
-
-
-
-
-        {
-            const string astTag = "ordermv_ast";
-            AstDotExporter exporter(astTag);
-            std::unordered_map<const OrderMoveVertex*, AstNode*> logicRoots;
-            for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
-                OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
-                if (OrderLogicVertex* const logicp = mvtx.logicp()) {
-                    if (AstNode* const rootp = logicp->nodep()) {
-                        logicRoots[&mvtx] = rootp;
-                        exporter.traverseRoot(rootp);
-                    }
-                }
-            }
-            UINFO(2, "logicRoot count: " << logicRoots.size());
-            if (!logicRoots.empty()) {
-                for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
-                    OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
-                    const auto fromIt = logicRoots.find(&mvtx);
-                    if (fromIt == logicRoots.end()) continue;
-                    AstNode* const rootp = fromIt->second;
-                    for (const V3GraphEdge& edge : mvtx.outEdges()) {
-                        const OrderMoveVertex* const target = edge.top()->as<OrderMoveVertex>();
-                        if (!target) continue;
-                        const auto targetIt = logicRoots.find(target);
-                        if (targetIt != logicRoots.end()) {
-                            exporter.addDependencyEdge(rootp, targetIt->second);
-                            continue;
-                        }
-                        for (const V3GraphEdge& transit : target->outEdges()) {
-                            const OrderMoveVertex* const transitVtx
-                                = transit.top()->as<OrderMoveVertex>();
-                            if (!transitVtx) continue;
-                            const auto transitIt = logicRoots.find(transitVtx);
-                            if (transitIt != logicRoots.end()) {
-                                exporter.addDependencyEdge(rootp, transitIt->second);
-                            }
-                        }
-                    }
-                }
-                const string astFilename = v3Global.debugFilename(astTag) + ".dot";
-                exporter.writeDot(astFilename);
-                UINFO(2, "OrderMove AST + ordering graph dumped to " << astFilename);
-            }
-        }
-
-        UINFO(2, endl << endl
-                      << "This is where I should be doing stuff - Hello World!" << endl
-                      << endl);
-        m_moveGraph.dumpDotFilePrefixed("_ordermt_movegraph_test");
-        {
-            UINFO(2, "\nOrderMoveGraph logic vertices (fanin/fanout + type):\n");
-
-            uint32_t preCounter = 0;
-            uint32_t stdCounter = 0;
-            uint32_t postCounter = 0;
-            uint32_t inEmptyCounter = 0;
-            uint32_t outEmptyCounter = 0;
-            // std::set<std::string> alwaysBodyNodeTypes;
-            std::unordered_map<std::string, uint64_t> alwaysBodyTypeCounts;
-            std::unordered_map<std::string, uint64_t> alwaysBodyTypeCountsStmts;
-            CountTree countTree{alwaysBodyTypeCounts, alwaysBodyTypeCountsStmts};
-
-            for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
-                OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
-                if (OrderLogicVertex* const lVtxp = mvtx.logicp()) {
-                    AstNode* const nodep = lVtxp->nodep();
-                    const bool noIn = mvtx.inEmpty();
-                    const bool noOut = mvtx.outEmpty();
-                    if (noIn) ++inEmptyCounter;
-                    if (noOut) ++outEmptyCounter;
-                    // UINFO(2, "  " << (noIn ? "no-fanin" : "fanin")
-                    //              << ", " << (noOut ? "no-fanout" : "fanout")
-                    //              << " : " << lVtxp->nodep()->typeName()
-                    //              << " " << lVtxp->name()
-                    //              << "\n");
-                    if (AstAlwaysPre* const prepp = VN_CAST(nodep, AlwaysPre)) {
-                        // UINFO(2, "  AstAlwaysPre @ " << prepp->fileline()->ascii() << "\n");
-                        for (AstNode* stmtp = prepp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
-                            //     UINFO(2, "    - " << stmtp->typeName() << " @ "
-                            //                     << stmtp->fileline()->ascii() << "\n");
-                            //     // V3EmitV::verilogForTree(stmtp, std::cout);
-                            //     // stmtp->dumpTree("- ");
-                            countTree(stmtp);  // all counts go into one map
-                            // ++alwaysBodyTypeCounts[stmtp->typeName()];
-                            // alwaysBodyNodeTypes.emplace(stmtp->typeName());
-                        }
-                        ++preCounter;
-                    } else if (AstAlwaysPost* const postp = VN_CAST(nodep, AlwaysPost)) {
-                        // UINFO(2, "  AstAlwaysPost @ " << postp->fileline()->ascii() << "\n");
-                        for (AstNode* stmtp = postp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
-                            //     UINFO(2, "    - " << stmtp->typeName() << " @ "
-                            //                     << stmtp->fileline()->ascii() << "\n");
-                            //     // V3EmitV::verilogForTree(stmtp, std::cout);
-                            //     // stmtp->dumpTree("- ");
-                            // alwaysBodyNodeTypes.emplace(stmtp->typeName());
-                            countTree(stmtp);
-                            // ++alwaysBodyTypeCounts[stmtp->typeName()];
-                        }
-                        ++stdCounter;
-                    } else if (AstAlways* const alwaysp = VN_CAST(nodep, Always)) {
-                        // UINFO(2, "  AstAlways @ " << alwaysp->fileline()->ascii() << "\n");
-                        for (AstNode* stmtp = alwaysp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
-                            //     UINFO(2, "    - " << stmtp->typeName() << " @ "
-                            //                     << stmtp->fileline()->ascii() << "\n");
-                            //     // V3EmitV::verilogForTree(stmtp, std::cout);
-                            //     // stmtp->dumpTree("- ");
-                            // alwaysBodyNodeTypes.emplace(stmtp->typeName());
-                            countTree(stmtp);
-                            // ++alwaysBodyTypeCounts[stmtp->typeName()];
-                        }
-                        ++postCounter;
-                    } else {
-                        UINFO(2, "  " << (noIn ? "no-fanin" : "fanin") << ", "
-                                      << (noOut ? "no-fanout" : "fanout") << " : "
-                                      << lVtxp->nodep()->typeName() << " " << lVtxp->name()
-                                      << "\n");
-                    }
-                    // UINFO(2, "");
-                }
-            }
-            // Add after the loop (before the block closes) to print:
-            UINFO(2, "\nAstAlways* body node types:\n");
-            // for (const auto& t : alwaysBodyNodeTypes) {
-            //     UINFO(2, "  " << t << "\n");
-            // }
-            for (const auto& it : alwaysBodyTypeCounts) {
-                UINFO(2, "  " << it.first << ": " << it.second);
-            }
-            UINFO(2, "\nAstAlways* body node types (statements):\n");
-            for (const auto& it : alwaysBodyTypeCountsStmts) {
-                UINFO(2, "  " << it.first << ": " << it.second);
-            }
-            UINFO(2, "AlwaysPre count: " << preCounter);
-            UINFO(2, "Always count: " << stdCounter);
-            UINFO(2, "AlwaysPost count: " << postCounter);
-            UINFO(2, "Sources: " << inEmptyCounter << ", Sinks: " << outEmptyCounter);
-        }
+        // std::unordered_set<const AstVar*> nba_reads;
+        // std::unordered_set<const AstVar*> nba_writes;
+        // std::unordered_set<const AstVar*> nonNbaReads;
+        // std::unordered_set<const AstVar*> nonNbaWrites;
+        //
+        // for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+        //     OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+        //     if (OrderLogicVertex* const logicp = mvtx.logicp()) {
+        //         if (AstNode* const rootp = logicp->nodep()) {
+        //             rootp->foreach([&](AstNode* nodep) {
+        //                 if (AstNodeVarRef* const varref = VN_CAST(nodep, NodeVarRef)) {
+        //                     VAccess const access = varref->access();
+        //                     if (access.isRW()) {
+        //                        UINFO(2, "RW access found!");
+        //                     } else if (access.isReadOnly()) {
+        //                        nba_reads.emplace(varref->varp());
+        //                     } else if (access.isWriteOnly()) {
+        //                        nba_writes.emplace(varref->varp());
+        //                     }
+        //                 }
+        //                 if (!nodep->isPure()) {
+        //                     UINFO(2, "Impure node found!!" << nodep->type());
+        //                 }
+        //             });
+        //         }
+        //     }
+        // }
+        // v3Global.rootp()->foreach([&](AstNode* nodep) {
+        //     if (AstNodeVarRef* const varref = VN_CAST(nodep, NodeVarRef)) {
+        //         VAccess const access = varref->access();
+        //         if (access.isRW()) {
+        //             UINFO(2, "RW access found!");
+        //         }
+        //         if (access.isReadOrRW() && nba_writes.find(varref->varp()) != nba_writes.end()) {
+        //             nonNbaReads.emplace(varref->varp());
+        //         }
+        //         if (access.isWriteOrRW() && nba_reads.find(varref->varp()) != nba_reads.end()) {
+        //             nonNbaWrites.emplace(varref->varp());
+        //         }
+        //     }
+        // });
+        //
+        // UINFO(2, "NBA reads: " << nba_reads.size());
+        // UINFO(2, "NBA writes: " << nba_writes.size());
+        // UINFO(2, "Non-NBA reads: " << nonNbaReads.size());
+        // UINFO(2, "Non-NBA writes: " << nonNbaWrites.size());
+        //
+        // std::unordered_set<const AstVar*> nba_vars = nba_reads;
+        // nba_vars.insert(nba_writes.begin(), nba_writes.end());
+        //
+        // int fullyCloneableCount = 0;
+        //
+        // for (const auto& nbaVar : nba_vars) {
+        //     if (nonNbaReads.find(nbaVar) == nonNbaReads.end() && nonNbaWrites.find(nbaVar) == nonNbaWrites.end()) {
+        //         fullyCloneableCount++;
+        //         // UINFO(2, "Fully cloneable: " << nbaVar->name());
+        //     }
+        // }
+        //
+        // std::unordered_set<const AstVar*> root_vars;
+        // v3Global.rootp()->foreach([&](AstNode* nodep) {
+        //     if (AstVar* const nbaVar = VN_CAST(nodep, Var)) {
+        //         if (nba_vars.find(nbaVar) != nba_vars.end()) {
+        //             root_vars.emplace(nbaVar);
+        //         }
+        //     }
+        // });
+        // UINFO(2, "Missing NBA vars in root: " << (nba_vars.size() - root_vars.size()));
+        //
+        //
+        //
+        // UINFO(2, "Fully cloneable: " << fullyCloneableCount);
+        //
+        //
+        //
+        //
+        // // Create clusters for Hypergraph!!
+        //
+        // std::vector<OrderMoveVertex*> sinks;
+        // for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+        //     OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+        //     if (mvtx.outEmpty()) {
+        //         sinks.emplace_back(&mvtx);
+        //     }
+        // }
+        // UINFO(2, "Making cones based on " << sinks.size() << " sink vertices");
+        //
+        // // Clear user pointer for cluster mapping
+        // m_moveGraph.userClearVertices();
+        //
+        // // TODO: move this into the OrderMoveVertex class
+        // std::vector<std::unique_ptr<std::unordered_set<uint32_t>>> clusterMappings;
+        // uint32_t edge_vertex_counts = 0;
+        // uint32_t coneCount = 0;
+        // for (OrderMoveVertex* seed : sinks) {
+        //     clusterMappings.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(std::unordered_set<uint32_t>{coneCount++}));
+        //     seed->userp(clusterMappings.back().get());
+        // }
+        // UINFO(2, "Set up " << coneCount << " sink nodes");
+        // GraphStreamUnordered sinkOrder{&m_moveGraph, GraphWay::REVERSE};
+        // while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+        //     auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+        //     if (OrderLogicVertex* const logicp = mvtxp->logicp()) {
+        //         std::unordered_set<uint32_t>* childCluster = static_cast<std::unordered_set<uint32_t>*>(mvtxp->userp());
+        //         for (const V3GraphEdge& vtxVarEdge : mvtxp->inEdges()) {
+        //             for (const V3GraphEdge& vtxEdge : vtxVarEdge.fromp()->inEdges()) {
+        //                 auto* parentVtx = static_cast<OrderMoveVertex*>(vtxEdge.fromp());
+        //                 if (const std::unordered_set<uint32_t>* clusterp = static_cast<std::unordered_set<uint32_t>*>(parentVtx->userp())) {
+        //                     bool isContained = true;
+        //                     for (uint32_t value : *childCluster) {
+        //                         if (clusterp->count(value) == 0) {
+        //                             isContained = false;
+        //                             break;
+        //                         }
+        //                     }
+        //                     if (!isContained) {
+        //                         bool foundCluster = false;
+        //                         for (auto& cluster : clusterMappings) {
+        //                             isContained = true;
+        //                             for (const auto& value : *childCluster) {
+        //                                 if (!cluster->count(value)) {
+        //                                     isContained = false;
+        //                                     break;
+        //                                 }
+        //                             }
+        //                             for (const auto& value : *clusterp) {
+        //                                 if (!cluster->count(value)) {
+        //                                     isContained = false;
+        //                                     break;
+        //                                 }
+        //                             }
+        //                             foundCluster = isContained;
+        //                             if (isContained) {
+        //                                 parentVtx->userp(cluster.get());
+        //                                 break;
+        //                             }
+        //                         }
+        //                         if (!foundCluster) {
+        //                             clusterMappings.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(*clusterp));
+        //                             clusterMappings.back()->insert(childCluster->begin(), childCluster->end());
+        //                             edge_vertex_counts += clusterMappings.back()->size();
+        //                             parentVtx->userp(clusterMappings.back().get());
+        //                         }
+        //                     }
+        //                 } else {
+        //                     parentVtx->userp(childCluster);
+        //                 }
+        //             }
+        //         }
+        //     } else {
+        //
+        //     }
+        // }
+        // UINFO(2, "Computed " << coneCount << " cones with " << clusterMappings.size() << " clusters");
+        //
+        // // Build color map for visualization
+        // std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2"};
+        // std::unordered_map<const void*, std::string> colorMap;
+        //
+        // GraphStreamUnordered sinkOrder2{&m_moveGraph, GraphWay::REVERSE};
+        // while (const V3GraphVertex* const vtxp = sinkOrder2.nextp()) {
+        //     auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+        //     if (const OrderLogicVertex* const logicp = mvtxp->logicp()) {
+        //         uint32_t clusterCounter = 0;
+        //         for (auto& it : clusterMappings) {
+        //             if (it.get() == mvtxp->userp()) {
+        //                 colorMap.emplace((void*)mvtxp, colors[clusterCounter]);
+        //                 break;
+        //             }
+        //             clusterCounter++;
+        //         }
+        //     }
+        // }
+        // m_moveGraph.dumpDotFile(v3Global.debugFilename("_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
+        //
+        //
+        //
+        // // UINFO(2, "Starting on hypergraph stuff");
+        // //
+        // // // Here we partition the hypergraph
+        // // {
+        // //     mt_kahypar_error_t error{};
+        // //
+        // //     const mt_kahypar_partition_id_t k = std::min(((int)coneCount), v3Global.opt.threads());
+        // //     UINFO(2, "Splitting into " << k << " blocks (" << (clusterMappings.size() - sinks.size()) << " hyperedges)");
+        // //
+        // //     // Initialize
+        // //     mt_kahypar_initialize(
+        // //             std::thread::hardware_concurrency() /* use all available cores */,
+        // //             true /* activate interleaved NUMA allocation policy */ );
+        // //     mt_kahypar_context_t* context = mt_kahypar_context_from_preset(DEFAULT);
+        // //
+        // //     const double imbalance = 0.3;
+        // //     // In the following, we partition a hypergraph into two blocks
+        // //     // with an allowed imbalance of 3% and optimize the connective metric (KM1)
+        // //     mt_kahypar_set_partitioning_parameters(context,
+        // //       k /* number of blocks */, imbalance /* imbalance parameter */,
+        // //       KM1 /* objective function */);
+        // //
+        // //     mt_kahypar_set_seed(42 /* seed */);
+        // //
+        // //     // Enable logging
+        // //     mt_kahypar_status_t status =
+        // //     mt_kahypar_set_context_parameter(context, VERBOSE, "1", &error);
+        // //     UASSERT(status == SUCCESS, "Could not enable kahypar logging: " << error.msg);
+        // //
+        // //     const mt_kahypar_hypernode_id_t num_vertices = sinks.size();
+        // //     const mt_kahypar_hyperedge_id_t num_edges = clusterMappings.size() - sinks.size();
+        // //
+        // //     std::unique_ptr<mt_kahypar_hyperedge_weight_t[]> hyperedge_weights = std::make_unique<mt_kahypar_hyperedge_weight_t[]>(num_edges);
+        // //
+        // //     // assign edge weights
+        // //
+        // //     std::unique_ptr<size_t[]> hyperedge_indices = std::make_unique<size_t[]>(num_edges + 1);
+        // //     hyperedge_indices[0] = 0;
+        // //     std::unique_ptr<mt_kahypar_hypernode_id_t[]> hyperedges = std::make_unique<mt_kahypar_hypernode_id_t[]>(edge_vertex_counts);
+        // //
+        // //     uint32_t edge_index_counter = 0;
+        // //     uint32_t edge = 0;
+        // //     for (auto it = std::next(clusterMappings.begin(), coneCount); it != clusterMappings.end(); ++it) {
+        // //         for (auto clusterIdx : *(*it).get()) {
+        // //             hyperedges[edge_index_counter] = clusterIdx;
+        // //             ++edge_index_counter;
+        // //         }
+        // //         hyperedge_indices[++edge] = edge_index_counter;
+        // //     }
+        // //     UINFO(2, "Ended at edge " << edge);
+        // //
+        // //     // assign edge indices
+        // //     // assign edges
+        // //
+        // //     mt_kahypar_hypergraph_t hypergraph = mt_kahypar_create_hypergraph(
+        // //             context, num_vertices, num_edges,
+        // //             hyperedge_indices.get(), hyperedges.get(),
+        // //             nullptr /* edge weights */, nullptr /* vertex weights */, &error);
+        // //     UASSERT(hypergraph.hypergraph != nullptr, "Could not create hypergraph" << error.msg);
+        // //
+        // //     mt_kahypar_partitioned_hypergraph_t partitioned_hg = mt_kahypar_partition(hypergraph, context, &error);
+        // //     UASSERT(partitioned_hg.partitioned_hg != nullptr, "Could not partition hypergraph" << error.msg);
+        // //
+        // //     // auto partition = std::make_unique<mt_kahypar_partition_id_t[]>(mt_kahypar_num_hypernodes(hypergraph));
+        // //     // mt_kahypar_get_partition(partitioned_hg, partition.get());
+        // //
+        // //     // assemble blocks
+        // //     std::unordered_map<mt_kahypar_partition_id_t, std::unordered_set<uint64_t>> clusterBlocks;
+        // //     for (mt_kahypar_hypernode_id_t node = 0; node < mt_kahypar_num_hypernodes(hypergraph); ++node) {
+        // //         mt_kahypar_partition_id_t block_id = mt_kahypar_block_id(partitioned_hg, node);
+        // //         if (auto clusterSet = clusterBlocks.find(block_id); clusterSet != clusterBlocks.end()) {
+        // //             clusterSet->second.emplace(node);
+        // //         } else {
+        // //             clusterBlocks.emplace(block_id, std::unordered_set<uint64_t>{node});
+        // //         }
+        // //     }
+        // //
+        // //     for (auto it : clusterBlocks) {
+        // //         for (auto it2 : it.second) {
+        // //             UINFO(2, "Block " << it.first << " contains node " << it2);
+        // //         }
+        // //     }
+        // //
+        // //     // Iterate over all edges
+        // //     // for (mt_kahypar_hyperedge_id_t edge = 0; edge < mt_kahypar_num_hyperedges(hypergraph); ++edge) {
+        // //     //     if (mt_kahypar_connectivity(partitioned_hg, edge) > 1) {
+        // //     //         UINFO(2, "KAHYPAR:  " << edge << " is cut");
+        // //     //     }
+        // //     // }
+        // //
+        // //
+        // //     mt_kahypar_free_context(context);
+        // //     mt_kahypar_free_hypergraph(hypergraph);
+        // //     mt_kahypar_free_partitioned_hypergraph(partitioned_hg);
+        // // }
+        //
+        //
+        //
+        //
+        //
+        //
+        // {
+        //     const string astTag = "ordermv_ast";
+        //     AstDotExporter exporter(astTag);
+        //     std::unordered_map<const OrderMoveVertex*, AstNode*> logicRoots;
+        //     for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+        //         OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+        //         if (OrderLogicVertex* const logicp = mvtx.logicp()) {
+        //             if (AstNode* const rootp = logicp->nodep()) {
+        //                 logicRoots[&mvtx] = rootp;
+        //                 exporter.traverseRoot(rootp);
+        //             }
+        //         }
+        //     }
+        //     UINFO(2, "logicRoot count: " << logicRoots.size());
+        //     if (!logicRoots.empty()) {
+        //         for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+        //             OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+        //             const auto fromIt = logicRoots.find(&mvtx);
+        //             if (fromIt == logicRoots.end()) continue;
+        //             AstNode* const rootp = fromIt->second;
+        //             for (const V3GraphEdge& edge : mvtx.outEdges()) {
+        //                 const OrderMoveVertex* const target = edge.top()->as<OrderMoveVertex>();
+        //                 if (!target) continue;
+        //                 const auto targetIt = logicRoots.find(target);
+        //                 if (targetIt != logicRoots.end()) {
+        //                     exporter.addDependencyEdge(rootp, targetIt->second);
+        //                     continue;
+        //                 }
+        //                 for (const V3GraphEdge& transit : target->outEdges()) {
+        //                     const OrderMoveVertex* const transitVtx
+        //                         = transit.top()->as<OrderMoveVertex>();
+        //                     if (!transitVtx) continue;
+        //                     const auto transitIt = logicRoots.find(transitVtx);
+        //                     if (transitIt != logicRoots.end()) {
+        //                         exporter.addDependencyEdge(rootp, transitIt->second);
+        //                     }
+        //                 }
+        //             }
+        //         }
+        //         const string astFilename = v3Global.debugFilename(astTag) + ".dot";
+        //         exporter.writeDot(astFilename);
+        //         UINFO(2, "OrderMove AST + ordering graph dumped to " << astFilename);
+        //     }
+        // }
+        //
+        // UINFO(2, endl << endl
+        //               << "This is where I should be doing stuff - Hello World!" << endl
+        //               << endl);
+        // m_moveGraph.dumpDotFilePrefixed("_ordermt_movegraph_test");
+        // {
+        //     UINFO(2, "\nOrderMoveGraph logic vertices (fanin/fanout + type):\n");
+        //
+        //     uint32_t preCounter = 0;
+        //     uint32_t stdCounter = 0;
+        //     uint32_t postCounter = 0;
+        //     uint32_t inEmptyCounter = 0;
+        //     uint32_t outEmptyCounter = 0;
+        //     // std::set<std::string> alwaysBodyNodeTypes;
+        //     std::unordered_map<std::string, uint64_t> alwaysBodyTypeCounts;
+        //     std::unordered_map<std::string, uint64_t> alwaysBodyTypeCountsStmts;
+        //     CountTree countTree{alwaysBodyTypeCounts, alwaysBodyTypeCountsStmts};
+        //
+        //     for (V3GraphVertex& vtx : m_moveGraph.vertices()) {
+        //         OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+        //         if (OrderLogicVertex* const lVtxp = mvtx.logicp()) {
+        //             AstNode* const nodep = lVtxp->nodep();
+        //             const bool noIn = mvtx.inEmpty();
+        //             const bool noOut = mvtx.outEmpty();
+        //             if (noIn) ++inEmptyCounter;
+        //             if (noOut) ++outEmptyCounter;
+        //             // UINFO(2, "  " << (noIn ? "no-fanin" : "fanin")
+        //             //              << ", " << (noOut ? "no-fanout" : "fanout")
+        //             //              << " : " << lVtxp->nodep()->typeName()
+        //             //              << " " << lVtxp->name()
+        //             //              << "\n");
+        //             if (AstAlwaysPre* const prepp = VN_CAST(nodep, AlwaysPre)) {
+        //                 // UINFO(2, "  AstAlwaysPre @ " << prepp->fileline()->ascii() << "\n");
+        //                 for (AstNode* stmtp = prepp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
+        //                     //     UINFO(2, "    - " << stmtp->typeName() << " @ "
+        //                     //                     << stmtp->fileline()->ascii() << "\n");
+        //                     //     // V3EmitV::verilogForTree(stmtp, std::cout);
+        //                     //     // stmtp->dumpTree("- ");
+        //                     countTree(stmtp);  // all counts go into one map
+        //                     // ++alwaysBodyTypeCounts[stmtp->typeName()];
+        //                     // alwaysBodyNodeTypes.emplace(stmtp->typeName());
+        //                 }
+        //                 ++preCounter;
+        //             } else if (AstAlwaysPost* const postp = VN_CAST(nodep, AlwaysPost)) {
+        //                 // UINFO(2, "  AstAlwaysPost @ " << postp->fileline()->ascii() << "\n");
+        //                 for (AstNode* stmtp = postp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
+        //                     //     UINFO(2, "    - " << stmtp->typeName() << " @ "
+        //                     //                     << stmtp->fileline()->ascii() << "\n");
+        //                     //     // V3EmitV::verilogForTree(stmtp, std::cout);
+        //                     //     // stmtp->dumpTree("- ");
+        //                     // alwaysBodyNodeTypes.emplace(stmtp->typeName());
+        //                     countTree(stmtp);
+        //                     // ++alwaysBodyTypeCounts[stmtp->typeName()];
+        //                 }
+        //                 ++stdCounter;
+        //             } else if (AstAlways* const alwaysp = VN_CAST(nodep, Always)) {
+        //                 // UINFO(2, "  AstAlways @ " << alwaysp->fileline()->ascii() << "\n");
+        //                 for (AstNode* stmtp = alwaysp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
+        //                     //     UINFO(2, "    - " << stmtp->typeName() << " @ "
+        //                     //                     << stmtp->fileline()->ascii() << "\n");
+        //                     //     // V3EmitV::verilogForTree(stmtp, std::cout);
+        //                     //     // stmtp->dumpTree("- ");
+        //                     // alwaysBodyNodeTypes.emplace(stmtp->typeName());
+        //                     countTree(stmtp);
+        //                     // ++alwaysBodyTypeCounts[stmtp->typeName()];
+        //                 }
+        //                 ++postCounter;
+        //             } else {
+        //                 UINFO(2, "  " << (noIn ? "no-fanin" : "fanin") << ", "
+        //                               << (noOut ? "no-fanout" : "fanout") << " : "
+        //                               << lVtxp->nodep()->typeName() << " " << lVtxp->name()
+        //                               << "\n");
+        //             }
+        //             // UINFO(2, "");
+        //         }
+        //     }
+        //     // Add after the loop (before the block closes) to print:
+        //     UINFO(2, "\nAstAlways* body node types:\n");
+        //     // for (const auto& t : alwaysBodyNodeTypes) {
+        //     //     UINFO(2, "  " << t << "\n");
+        //     // }
+        //     for (const auto& it : alwaysBodyTypeCounts) {
+        //         UINFO(2, "  " << it.first << ": " << it.second);
+        //     }
+        //     UINFO(2, "\nAstAlways* body node types (statements):\n");
+        //     for (const auto& it : alwaysBodyTypeCountsStmts) {
+        //         UINFO(2, "  " << it.first << ": " << it.second);
+        //     }
+        //     UINFO(2, "AlwaysPre count: " << preCounter);
+        //     UINFO(2, "Always count: " << stdCounter);
+        //     UINFO(2, "AlwaysPost count: " << postCounter);
+        //     UINFO(2, "Sources: " << inEmptyCounter << ", Sinks: " << outEmptyCounter);
+        // }
 
         ///////////////////////////
         ///////////////////////////

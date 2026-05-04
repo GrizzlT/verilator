@@ -311,6 +311,7 @@ RAW_OBJS_PCH_ASTNOMT = \
   V3OrderMoveGraph.o \
   V3OrderParallel.o \
   V3OrderHypergraph.o \
+  V3OrderHyperMoveGraph.o \
   V3OrderProcessDomains.o \
   V3OrderSerial.o \
   V3Param.o \
