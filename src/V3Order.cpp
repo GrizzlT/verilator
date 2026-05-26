@@ -75,6 +75,7 @@
 
 #include "V3OrderInternal.h"
 #include "V3Sched.h"
+#include "V3GraphStream.h"
 
 #include <memory>
 #include <vector>
@@ -110,12 +111,25 @@ AstCFunc* V3Order::order(AstNetlist* netlistp,  //
     const std::unique_ptr<OrderGraph> graph = buildOrderGraph(netlistp, logic, trigToSen);
     // Order it
     orderOrderGraph(*graph, tag);
+    UINFO(2, "Count of order graph = " << graph->vertices().size());
+
     // Assign sensitivity domains to combinational logic
     processDomains(netlistp, *graph, tag, externalDomains);
     // Build the move graph
     OrderMoveDomScope::clear();
     const std::unique_ptr<OrderMoveGraph> moveGraphp = OrderMoveGraph::build(*graph, trigToSen);
     if (dumpGraphLevel() >= 9) moveGraphp->dumpDotFilePrefixed(tag + "_ordermv");
+
+    uint32_t checkCounter = 0;
+    GraphStreamUnordered graphWalk{moveGraphp.get(), GraphWay::REVERSE};
+    while (const V3GraphVertex* vtxp = graphWalk.nextp()) {
+        const OrderMoveVertex* mvtx = static_cast<const OrderMoveVertex*>(vtxp);
+        if (const auto* it = mvtx->logicp()) {
+            checkCounter++;
+        }
+    }
+    UINFO(2, "Actually counted " << checkCounter << " checked vertices");
+    UINFO(2, "Count of move graph = " << moveGraphp->vertices().size());
 
     // The ordered statements, if there are any
     AstNodeStmt* stmtsp = nullptr;

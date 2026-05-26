@@ -28,3 +28,6 @@
 /// As major * 100000 + minor * 1000, e.g. 1002000 == 1.002
 // Autoconf substitutes this with the strings from AC_INIT.
 #define VERILATOR_VERSION_INTEGER @VERILATOR_VERSION_INTEGER@
+
+/* Defined if the KaHyPar hypergraph partitioner is available */
+#undef HAVE_KAHYPAR

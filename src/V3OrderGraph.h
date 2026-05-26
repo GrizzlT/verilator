@@ -69,6 +69,7 @@
 
 #include "V3Ast.h"
 #include "V3Graph.h"
+#include "V3Sched.h"
 
 class OrderLogicVertex;
 class OrderVarVertex;
@@ -144,13 +145,16 @@ class OrderLogicVertex final : public OrderEitherVertex {
     AstSenTree* const m_hybridp;  // Additional sensitivities for hybrid combinational logic
 
 public:
+    V3Sched::LogicByScope* m_lbs = nullptr;
+
     // CONSTRUCTOR
     OrderLogicVertex(OrderGraph* graphp, AstScope* scopep, AstSenTree* domainp,
-                     AstSenTree* hybridp, AstNode* nodep) VL_MT_DISABLED
+                     AstSenTree* hybridp, AstNode* nodep, V3Sched::LogicByScope* lbs = nullptr) VL_MT_DISABLED
         : OrderEitherVertex{graphp, domainp},
           m_nodep{nodep},
           m_scopep{scopep},
-          m_hybridp{hybridp} {
+          m_hybridp{hybridp},
+          m_lbs{lbs} {
         UASSERT_OBJ(scopep, nodep, "Must not be null");
         UASSERT_OBJ(!(domainp && hybridp), nodep, "Cannot have bot domainp and hybridp set");
     }

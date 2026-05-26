@@ -40,13 +40,14 @@
 #include "V3SenTree.h"
 #include "V3File.h"
 #include "V3AstUserAllocator.h"
+#include "V3Ast.h"
 
+#include <string>
 #include <set>
 #include <unordered_set>
 #include <unordered_map>
 
 #include <mtkahypar.h>
-
 
 VL_DEFINE_DEBUG_FUNCTIONS;
 
@@ -65,6 +66,7 @@ struct NbaLogic {
     AstScope* scopep;
     AstSenTree* senTreep;
     std::vector<AstNode*> logicp;
+    LogicByScope* lbs;
 };
 
 class SchedSenVertex final : public V3GraphVertex {
@@ -94,11 +96,14 @@ class SchedLogicVertex final : public V3GraphVertex {
     AstNode* const m_logicp;
 
 public:
-    SchedLogicVertex(V3Graph* graphp, AstScope* scopep, AstSenTree* senTreep, AstNode* logicp)
+    LogicByScope* const m_lbs;
+
+    SchedLogicVertex(V3Graph* graphp, AstScope* scopep, AstSenTree* senTreep, AstNode* logicp, LogicByScope* lbs)
         : V3GraphVertex{graphp}
         , m_scopep{scopep}
         , m_senTreep{senTreep}
-        , m_logicp{logicp} {}
+        , m_logicp{logicp}
+        , m_lbs{lbs} {}
     AstScope* scopep() const { return m_scopep; }
     AstSenTree* senTreep() const { return m_senTreep; }
     AstNode* logicp() const { return m_logicp; }
@@ -148,6 +153,7 @@ class SchedGraphBuilder final : public VNVisitor {
     std::unordered_map<VNRef<AstSenItem>, SchedSenVertex*> m_senVertices;
     AstScope* m_scopep = nullptr;  // AstScope of the current AstActive
     AstSenTree* m_senTreep = nullptr;  // AstSenTree of the current AstActive
+    LogicByScope* m_lbs = nullptr;
     // Predicate for whether a read of the given variable triggers this block
     std::function<bool(AstVarScope*)> m_readTriggersThisLogic;
     // The DPI export trigger variable, if any
@@ -201,7 +207,7 @@ class SchedGraphBuilder final : public VNVisitor {
         UASSERT_OBJ(m_senTreep, nodep, "Should be under AstActive");
 
         SchedLogicVertex* const logicVtxp
-            = new SchedLogicVertex{m_graphp, m_scopep, m_senTreep, nodep};
+            = new SchedLogicVertex{m_graphp, m_scopep, m_senTreep, nodep, m_lbs};
 
         // Clocked or hybrid logic has explicit sensitivity, so add edge from sensitivity vertex
         if (!m_senTreep->hasCombo()) {
@@ -278,8 +284,8 @@ class SchedGraphBuilder final : public VNVisitor {
     }
     // LCOV_EXCL_STOP
 
-    SchedGraphBuilder(const LogicByScope& clockedLogic, const LogicByScope& combinationalLogic,
-                      const LogicByScope& hybridLogic) {
+    SchedGraphBuilder(LogicByScope& clockedLogic, LogicByScope& combinationalLogic,
+                      LogicByScope& hybridLogic) {
         // Build the data flow graph
         const auto iter = [this](const LogicByScope& lbs) {
             for (const auto& pair : lbs) {
@@ -289,21 +295,24 @@ class SchedGraphBuilder final : public VNVisitor {
             }
         };
         // Clocked logic is never triggered by reads
+        m_lbs = &clockedLogic;
         m_readTriggersThisLogic = [](AstVarScope*) { return false; };
         iter(clockedLogic);
         // Combinational logic is always triggered by reads
+        m_lbs = &clockedLogic;
         m_readTriggersThisLogic = [](AstVarScope*) { return true; };
         iter(combinationalLogic);
         // Hybrid logic is triggered by all reads, except for reads of the explicit sensitivities
+        m_lbs = &clockedLogic;
         m_readTriggersThisLogic = [](AstVarScope* vscp) { return !vscp->user2(); };
         iter(hybridLogic);
     }
 
 public:
     // Build the dataflow graph for partitioning
-    static std::unique_ptr<V3Graph> build(const LogicByScope& clockedLogic,
-                                          const LogicByScope& combinationalLogic,
-                                          const LogicByScope& hybridLogic) {
+    static std::unique_ptr<V3Graph> build(LogicByScope& clockedLogic,
+                                          LogicByScope& combinationalLogic,
+                                          LogicByScope& hybridLogic) {
         SchedGraphBuilder visitor{clockedLogic, combinationalLogic, hybridLogic};
         return std::unique_ptr<V3Graph>{visitor.m_graphp};
     }
@@ -421,6 +430,8 @@ class OrderGraphBuilder final : public VNVisitor {
     AstSenTree* m_domainp = nullptr;
     // Sensitivity list for hybrid logic, nullptr for everything else
     AstSenTree* m_hybridp = nullptr;
+    // original LogicByScope the current Active was included in
+    LogicByScope* m_lbs = nullptr;
 
     bool m_inClocked = false;  // Underneath clocked AstActive
     bool m_inPre = false;  // Underneath AlwaysPre
@@ -434,7 +445,7 @@ class OrderGraphBuilder final : public VNVisitor {
         // Reset VarUsage
         AstNode::user2ClearTree();
         // Create LogicVertex for this logic node
-        m_logicVxp = new OrderLogicVertex{m_graphp, m_scopep, m_domainp, m_hybridp, nodep};
+        m_logicVxp = new OrderLogicVertex{m_graphp, m_scopep, m_domainp, m_hybridp, nodep, m_lbs};
         // Gather variable dependencies based on usage
         iterateChildren(nodep);
         // Finished with this logic
@@ -677,8 +688,10 @@ class OrderGraphBuilder final : public VNVisitor {
         // Build the graph
         for (const auto& tuple : coll) {
             m_scopep = tuple.scopep;
+            m_lbs = tuple.lbs;
             iterateActive(tuple);
             m_scopep = nullptr;
+            m_lbs = nullptr;
         }
     }
     ~OrderGraphBuilder() override = default;
@@ -938,12 +951,13 @@ void processDomains(AstNetlist* netlistp,  //
 
 //######################################################################
 
-void addLogic(std::vector<NbaLogic>& container, AstScope* scopep, AstSenTree* senTreep, AstNode* logicp) {
+void addLogic(std::vector<NbaLogic>& container, AstScope* scopep, AstSenTree* senTreep, AstNode* logicp, LogicByScope* origLbs) {
     if (container.empty() || container.back().scopep != scopep || container.back().senTreep != senTreep) {
         container.emplace_back((NbaLogic){
             .scopep = scopep,
             .senTreep = senTreep,
-            .logicp = (std::vector<AstNode*>){logicp}
+            .logicp = (std::vector<AstNode*>){logicp},
+            .lbs = origLbs,
         });
     } else {
         container.back().logicp.emplace_back(logicp);
@@ -958,10 +972,12 @@ public:
     HyperMergeInfo(int partitionId, bool isClone = false)
         : m_partitionId{partitionId},
           m_isClone{isClone} {}
-    int partitionId() { return m_partitionId; }
-    bool isClone() { return m_isClone; }
+    int partitionId() const { return m_partitionId; }
+    bool isClone() const { return m_isClone; }
 };
 
+
+#include "V3OrderHypergraphRename.h"
 
 //######################################################################
 // Hypergraph class functions
@@ -987,9 +1003,9 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         for (V3GraphVertex& vtx : graphp->vertices()) {
             if (const auto lvtxp = vtx.cast<SchedLogicVertex>()) {
                 if (lvtxp->color() == 0) {
-                    addLogic(nba_partition, lvtxp->scopep(), lvtxp->senTreep(), lvtxp->logicp());
+                    addLogic(nba_partition, lvtxp->scopep(), lvtxp->senTreep(), lvtxp->logicp(), lvtxp->m_lbs);
                 } else {
-                    addLogic(act_partition, lvtxp->scopep(), lvtxp->senTreep(), lvtxp->logicp());
+                    addLogic(act_partition, lvtxp->scopep(), lvtxp->senTreep(), lvtxp->logicp(), lvtxp->m_lbs);
                 }
             }
         }
@@ -1036,10 +1052,10 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
                             }
                         });
                         if (!toActiveRegion) {
-                            addLogic(nba_partition, scopep, activep->sentreep(), logicp);
+                            addLogic(nba_partition, scopep, activep->sentreep(), logicp, &logicClasses.m_clocked);
                         }
                     } else if (AstAlwaysPost* const logicp = VN_CAST(nodep, AlwaysPost)) {
-                        addLogic(nba_partition, scopep, activep->sentreep(), logicp);
+                        addLogic(nba_partition, scopep, activep->sentreep(), logicp, &logicClasses.m_clocked);
                     }
                 }
             }
@@ -1084,6 +1100,36 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
 
 
     ///// START OF HYPERGRAPH ALGORITHM ///////
+
+    std::unordered_set<const AstVarScope*> nbaReadWrites;
+    {
+        std::unordered_set<const AstVarScope*> nbaReads;
+        GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::FORWARD};
+        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            OrderLogicVertex* const logicp = mvtxp->logicp();
+            if (AstNode* const rootp = logicp->nodep()) {
+                rootp->foreach([&nbaReads, &nbaReadWrites](AstNodeVarRef* nodep) {
+                    AstVar* varp = nodep->varp();
+                    if (varp) {
+                        VAccess const access = nodep->access();
+                        if (access.isReadOnly()) {
+                            nbaReads.emplace(nodep->varScopep());
+                        } else if (access.isWriteOnly() && nbaReads.find(nodep->varScopep()) != nbaReads.end()) {
+                            nbaReadWrites.emplace(nodep->varScopep());
+                        } else if (access.isRW()) {
+                            nbaReads.emplace(nodep->varScopep());
+                            nbaReadWrites.emplace(nodep->varScopep());
+                        }
+                    }
+                });
+            }
+        }
+        UINFO(2, "Found " << nbaReadWrites.size() << " writes after reads");
+        for (const auto* it : nbaReadWrites) {
+            UINFO(2, it->name() << " is written after being read");
+        }
+    }
 
     // std::unordered_set<const AstVar*> nba_reads;
     // std::unordered_set<const AstVar*> nba_writes;
@@ -1173,8 +1219,26 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
     moveGraph->userClearVertices();
     moveGraph->userClearEdges();
 
+    // assign weights to the graph
+    {
+        uint32_t impureCount = 0;
+        GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::FORWARD};
+        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            OrderLogicVertex* const logicp = mvtxp->logicp();
+            if (!deepPurityCheck(logicp->nodep())) {
+                impureCount += 1;
+                const_cast<OrderMoveVertex*>(mvtxp)->weight(100000); // we absolutely do not want impure nodes in our partitioning!!
+            }
+            // TODO: add critical path weight
+        }
+        // TODO: turn into warning
+        UINFO(0, "Encountered " << impureCount << " logic vertices with side-effects, this will deteriorate performance");
+    }
+
     // Keep track of which groups of sink ids exist in the graph
     std::vector<std::unique_ptr<std::unordered_set<uint32_t>>> clusterMappings;
+    std::unordered_map<std::unordered_set<uint32_t>*, uint32_t> weightMappings;
     uint32_t edge_vertex_counts = 0;
     uint32_t coneCount = 0;
     for (OrderMoveVertex* seed : sinks) {
@@ -1258,12 +1322,14 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
                     parentVtx->userp(childCluster);
                 }
             }
+            weightMappings[childCluster] += mvtxp->weight();
+            // TODO: handle sink weights differently from cluster weights
         }
         UINFO(2, "Computed " << coneCount << " cones with " << clusterMappings.size() << " clusters");
     }
 
     // Build color map for visualization
-    std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2"};
+    std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2", "forestgreen", "cyan"};
     std::unordered_map<const void*, std::string> colorMap;
 
     {
@@ -1328,6 +1394,8 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         UASSERT(status == SUCCESS, "Could not enable kahypar logging: " << error.msg);
 
         const mt_kahypar_hypernode_id_t num_vertices = sinks.size();
+        std::unique_ptr<mt_kahypar_hypernode_weight_t[]> hypernode_weights = std::make_unique<mt_kahypar_hypernode_weight_t[]>(num_vertices);
+        std::fill(hypernode_weights.get(), hypernode_weights.get() + num_vertices, 1);
         const mt_kahypar_hyperedge_id_t num_edges = clusterMappings.size() - sinks.size();
 
         std::unique_ptr<mt_kahypar_hyperedge_weight_t[]> hyperedge_weights = std::make_unique<mt_kahypar_hyperedge_weight_t[]>(num_edges);
@@ -1343,6 +1411,7 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         uint32_t edge = 0;
         // skip sink ids and iterate over the clusters with more than 1 sink id
         for (auto it = std::next(clusterMappings.begin(), coneCount); it != clusterMappings.end(); ++it) {
+            hyperedge_weights[edge] = weightMappings[(*it).get()];
             for (auto clusterIdx : *(*it).get()) {
                 hyperedges[edge_index_counter] = clusterIdx;
                 ++edge_index_counter;
@@ -1355,7 +1424,7 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         mt_kahypar_hypergraph_t hypergraph = mt_kahypar_create_hypergraph(
                 context, num_vertices, num_edges,
                 hyperedge_indices.get(), hyperedges.get(),
-                nullptr /* edge weights */, nullptr /* vertex weights */, &error);
+                hyperedge_weights.get(), hypernode_weights.get(), &error);
         UASSERT(hypergraph.hypergraph != nullptr, "Could not create hypergraph" << error.msg);
 
         // partition hypergraph
@@ -1391,17 +1460,17 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
     for (OrderMoveVertex* seed : sinks) {
         const std::unordered_set<uint32_t>* cluster = static_cast<std::unordered_set<uint32_t>*>(seed->userp());
         const int partitionId = conePartitionIds[(*static_cast<std::unordered_set<uint32_t>*>(seed->userp())->begin())];
-        UINFO(2, "Partition id: " << partitionId);
+        // UINFO(2, "Partition id: " << partitionId);
         seed->userp(new HyperMergeInfo{partitionId});
-        seed->user(partitionId);
         for (V3GraphEdge& vtxEdge : seed->inEdges()) {
             vtxEdge.user(partitionId);
-            UINFO(2, "Edge id: " << vtxEdge.user());
+            // UINFO(2, "Edge id: " << vtxEdge.user());
         }
     }
 
     // clone vertices into partitions
     UINFO(2, "Start cloning...");
+    uint32_t cloneCount = 0;
     {
         std::set<int> partition_ids;
         // iterate backwards through scheduling graph
@@ -1420,42 +1489,38 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
 
             // if more than 1, clone (n - 1) times
             if (partition_ids.size() > 1) {
-                UINFO(2, "Oop, Needs splitting!!");
-                if (!logicp->nodep()->isPure()) {
+                cloneCount += 1;
+                // UINFO(2, "Oop, Needs splitting!!");
+                if (!deepPurityCheck(logicp->nodep())) {
                     // log impure nodes verbose!!
-                    UINFO(2, "IMPURE DETECTED ON PARTITION EDGE!");
+                    UINFO(0, "IMPURE DETECTED ON PARTITION EDGE!");
                 } else {
                     for (auto it = std::next(partition_ids.begin(), 1); it != partition_ids.end(); ++it) {
                         int partitionId = *it;
                         // deep clone AST (ignore impure nodes)
-                        UINFO(2, "About to clone!");
                         AstNode* clonedLogic = logicp->nodep()->cloneTreePure(false);
-                        UINFO(2, "Figure out previous AstActive");
+                        // walk up tree to previous AstActive
                         AstNode* parent = logicp->nodep()->backp();
                         while (parent && !VN_IS(parent, Active)) {
                             parent = parent->backp();
                         }
                         AstActive* origActive = VN_AS(parent, Active);
                         // TODO: replace senTrees later when propagating renaming
-                        UINFO(2, "Create new AstActive");
                         AstActive* newActivep = new AstActive{logicp->nodep()->fileline(), "", origActive->sentreep()};
 
-                        UINFO(2, "Add to tree");
                         newActivep->addStmtsp(clonedLogic);
-                        UINFO(2, "Add to tree");
                         logicp->scopep()->addBlocksp(newActivep);
+                        logicp->m_lbs->emplace_back(logicp->scopep(), newActivep);
 
-                        UINFO(2, "Create new OrderLogicVertex");
-                        OrderLogicVertex* newLogicVtx = new OrderLogicVertex{orderGraph.get(), logicp->scopep(), logicp->domainp(), logicp->hybridp(), clonedLogic};
-                        UINFO(2, "Create new OrderMoveVertex");
+                        OrderLogicVertex* newLogicVtx = new OrderLogicVertex{orderGraph.get(), logicp->scopep(), logicp->domainp(), logicp->hybridp(), clonedLogic, logicp->m_lbs};
                         OrderMoveVertex* newMoveVtx = new OrderMoveVertex{*moveGraph, newLogicVtx, newLogicVtx->domainp()};
 
                         // visit and store all variable writes in HyperMergeInfo
                         // (rename based on partition id, variable will be unique per partition)
-                        UINFO(2, "Assign new HyperMergeInfo");
+                        // UINFO(2, "Assign new HyperMergeInfo");
                         newMoveVtx->userp(new HyperMergeInfo{partitionId, true});
 
-                        UINFO(2, "Rerouting edges!");
+                        // UINFO(2, "Rerouting edges!");
                         // reroute edges based on partition
                         for (V3GraphEdge* const vtxEdge : const_cast<OrderMoveVertex*>(mvtxp)->outEdges().unlinkable()) {
                             if (vtxEdge->user() == partitionId) {
@@ -1463,13 +1528,13 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
                             }
                         }
 
-                        UINFO(2, "Copying inEdges");
+                        // UINFO(2, "Copying inEdges");
                         // copy all input edges to this clone
                         for (const V3GraphEdge& vtxEdge : mvtxp->inEdges()) {
                             V3GraphEdge* newEdge = vtxEdge.clone(moveGraph.get(), vtxEdge.fromp(), newMoveVtx);
                             newEdge->user(partitionId);
                         }
-                        UINFO(2, "Done!");
+                        // UINFO(2, "Done!");
                     }
                 }
             }
@@ -1484,24 +1549,101 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         }
     }
     moveGraph->dumpDotFile(v3Global.debugFilename("repcut_cloned_tree_before_renaming") + ".dot", false, &colorMap);
-    UINFO(2, moveGraph->vertices().size() << " vertices in new graph");
+    UINFO(2, moveGraph->vertices().size() << " vertices in new graph after cloning " << cloneCount << " vertices");
+
+
+    // determine which variables create data races for being in different cones
+    UINFO(2, "Determine data races");
+    {
+        std::unordered_map<AstVarScope*, std::unordered_set<int>> coneVarCounter;
+        GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::FORWARD};
+        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            OrderLogicVertex* const logicp = mvtxp->logicp();
+            const HyperMergeInfo* infop = static_cast<const HyperMergeInfo*>(mvtxp->userp());
+
+            if (AstNode* const rootp = logicp->nodep()) {
+                rootp->foreach([&nbaReadWrites, &coneVarCounter, infop](AstNodeVarRef* nodep) {
+                    AstVar* varp = nodep->varp();
+                    if (varp && nodep->access().isReadOrRW() && nbaReadWrites.find(nodep->varScopep()) != nbaReadWrites.end()) {
+                        coneVarCounter[nodep->varScopep()].emplace(infop->partitionId());
+                    }
+                });
+            }
+        }
+        // remove all safe variables
+        for (auto it = coneVarCounter.begin(); it != coneVarCounter.end(); ) {
+            if (it->second.size() < 2) {
+                it = coneVarCounter.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        UINFO(2, "There are " << coneVarCounter.size() << " problematic varScopes");
+        for (auto it : coneVarCounter) {
+            UINFO(2, it.first->name() << " will cause a data race");
+        }
+    }
+
+    std::unordered_map<int, std::unordered_map<AstVar*, std::pair<AstVar*, bool>>> varMappings;
+    // Create shadow variables to create single ownership per cone over variables
+    UINFO(2, "Create shadow variable stub");
+    {
+        // create new variable or take existing
+
+        // attach to new AstAlwaysPre
+
+        // attach alwayspre to active, but which one???
+    }
+
 
     // propagate variable renaming
     UINFO(2, "Start rename propagation");
     {
+        std::unordered_map<int, std::unordered_map<AstSenTree*, AstSenTree*>> senMappings;
+
         // iterate forwards through scheduling graph
+        GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::FORWARD};
+        while (const V3GraphVertex* vtxp = sinkOrder.nextp()) {
+            const auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+            HyperMergeInfo* infop = const_cast<HyperMergeInfo*>(static_cast<HyperMergeInfo*>(mvtxp->userp()));
+            std::unordered_map<AstVar*, std::pair<AstVar*, bool>>& mapping = varMappings[infop->partitionId()];
 
-            // merge renaming info with parent's renaming data
+            AstNode* parent = mvtxp->logicp()->nodep()->backp();
+            while (parent && !VN_IS(parent, Active)) {
+                parent = parent->backp();
+            }
+            AstActive* origActive = VN_AS(parent, Active);
+            if (sentreeNeedsCheck(origActive->sentreep(), &mapping)) {
+                UINFO(2, "IMPORTANT - Sentree needs updating!!");
+            }
 
-            // create new var or reference existing
-            // create new AstSenTree or reference existing
+            // merge renaming info with all parents' renaming data
+            if (infop->isClone()) {
+                UINFO(2, "Next CLONE!");
+                // create new AstSenTree or reference existing
+                HypergraphRenameVisitor visitor{mvtxp->logicp()->nodep(), infop->partitionId(), true, &mapping};
+            } else {
+                UINFO(2, "Next ORIG");
+                // simply check with parent to see which variables got renamed
+                if (mapping.size() > 0) {
+                    // UINFO(2, "Change detected!");
+                    HypergraphRenameVisitor visitor{mvtxp->logicp()->nodep(), infop->partitionId(), false, &mapping};
+                }
+            }
+        }
     }
+    UINFO(2, "Done editing AST");
+
+    // TODO: check for original AstAlways to have changed AstSenTree -> important!!
 
     // clean up userp in OrderMoveVertex
     // for (V3GraphVertex& vtx : moveGraph->vertices()) {
     //     const HyperMergeInfo* infop = static_cast<HyperMergeInfo*>(vtx.userp());
-    //     VL_DO_DANGLING(delete infop, infop);
-    //     vtx.userp(nullptr);
+    //     if (infop) {
+    //         VL_DO_DANGLING(delete infop, infop);
+    //         vtx.userp(nullptr);
+    //     }
     // }
 
 }

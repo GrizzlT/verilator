@@ -2705,6 +2705,7 @@ class Partitioner final {
         //     }
         // }
         // m_moveGraph.dumpDotFile(v3Global.debugFilename("_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
+        m_moveGraph.dumpDotFile(v3Global.debugFilename("_ordermt_movegraph_clusters") + ".dot", false);
         //
         //
         //
@@ -3032,6 +3033,8 @@ struct MTaskVxIdLessThan final {
 AstNodeStmt* V3Order::createParallel(const OrderGraph& orderGraph, OrderMoveGraph& moveGraph,
                                      const std::string& tag, bool slow) {
     UINFO(2, "  Constructing parallel code for '" + tag + "'");
+
+    moveGraph.dumpDotFile(v3Global.debugFilename(tag + "_ordermv_repcut") + ".dot", false);
 
     // For nondeterminism debug:
     hashGraphDebug(orderGraph, "V3OrderParallel's input OrderGraph");

@@ -314,6 +314,7 @@ set(COMMON_SOURCES
     V3OrderGraphBuilder.cpp
     V3OrderMoveGraph.cpp
     V3OrderParallel.cpp
+    V3OrderHypergraph.cpp
     V3OrderProcessDomains.cpp
     V3OrderSerial.cpp
     V3Os.cpp

@@ -9,5 +9,5 @@ Description: fast free Verilog simulator
 URL: https://verilator.org
 Version: @PACKAGE_VERSION_NUMBER@
 Requires:
-Libs:
-Cflags: -I${includedir} -I${includedir}/vltstd
+Libs: @CFG_KAHYPAR_LDFLAGS@ @CFG_KAHYPAR_LDLIBS@
+Cflags: @CFG_KAHYPAR_CFLAGS@ -I${includedir} -I${includedir}/vltstd
