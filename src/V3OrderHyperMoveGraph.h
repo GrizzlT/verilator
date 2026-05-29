@@ -46,6 +46,7 @@ class OrderMoveVertex final : public V3GraphVertex {
     V3ListLinks<OrderMoveVertex> m_links;  // List links to store instances of this class
 
     uint32_t m_weight;
+    bool m_impure;
 
     // METHODS
     std::string dotColor() const override { return logicp() ? logicp()->dotColor() : "yellow"; }
@@ -72,7 +73,7 @@ public:
 
     // CONSTRUCTORS
     OrderMoveVertex(OrderMoveGraph& graph, OrderLogicVertex* lVtxp,
-                    const AstSenTree* domainp, uint32_t weight = 0) VL_MT_DISABLED;
+                    const AstSenTree* domainp, uint32_t weight = 0, bool impure = false) VL_MT_DISABLED;
     ~OrderMoveVertex() override = default;
     VL_UNCOPYABLE(OrderMoveVertex);
 
@@ -80,6 +81,8 @@ public:
     OrderMoveDomScope& domScope() const { return m_domScope; }
     void weight(uint32_t weight) { m_weight = weight; }
     uint32_t weight() const { return m_weight; }
+    void impure(bool impure) { m_impure = impure; }
+    bool impure() const { return m_impure; }
 };
 
 //======================================================================

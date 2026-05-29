@@ -1,24 +1,27 @@
 
 class DeepPurityVisitor final : public VNVisitor {
     bool m_pure = true;
+    bool m_printimpurity = true;
 
     void visit(AstNode* nodep) {
         m_pure = m_pure && nodep->isPure();
-        if (m_pure) {
-            iterateChildren(nodep);
+        if (m_printimpurity) {
+            nodep->purityCheck();
         }
+        iterateChildren(nodep);
     }
 
 public:
-    DeepPurityVisitor(AstNode* nodep) {
+    DeepPurityVisitor(AstNode* nodep, bool printImpurity)
+      : m_printimpurity{printImpurity} {
         iterate(nodep);
     }
 
     bool purity() const { return m_pure; }
 };
 
-bool deepPurityCheck(AstNode* nodep) {
-    return DeepPurityVisitor(nodep).purity();
+bool deepPurityCheck(AstNode* nodep, bool printImpurity) {
+    return DeepPurityVisitor(nodep, printImpurity).purity();
 }
 
 class HypergraphRenameVisitor final : public VNVisitor {
@@ -36,7 +39,7 @@ class HypergraphRenameVisitor final : public VNVisitor {
         if (!nodep->varp()) {
             UINFO(2, "VarRef without valid Var found - WARNINGGG");
         } else {
-            UINFO(2, "Encountered var           " << nodep->varp()->shortName());
+            // UINFO(2, "Encountered var           " << nodep->varp()->shortName());
             if (nodep->access() == VAccess::READ) {
                 auto it = m_varMappings->find(nodep->varp());
                 if (it != m_varMappings->end() && !it->second.second) {
@@ -59,7 +62,7 @@ class HypergraphRenameVisitor final : public VNVisitor {
                         }
 
                         if (existingVarscp) {
-                            UINFO(2, "Existing varscope!");
+                            // UINFO(2, "Existing varscope!");
                             nodep->varScopep(existingVarscp);
                         } else {
                             AstVarScope* const newVarscp = new AstVarScope{flp, scopep, it->second.first};
@@ -89,20 +92,20 @@ class HypergraphRenameVisitor final : public VNVisitor {
                         }
 
                         const std::string name = "__repcut__" + std::to_string(m_partitionId) + vscp->varp()->shortName();
-                        UINFO(2, "Renaming to " << name);
+                        // UINFO(2, "Renaming to " << name);
                         varp.first = new AstVar{flp, vscp->varp()->varType(), name, vscp->dtypep()};
                         modp->addStmtsp(varp.first);
                     } else {
                         // UINFO(2, "Found write mapping for " << nodep->varp()->shortName());
                         if (!m_renameWrites) {
-                            UINFO(2, "Hiding " << varp.first->shortName());
+                            // UINFO(2, "Hiding " << varp.first->shortName());
                             varp.second = true;
                             return;
                         }
                     }
-                    if (varp.second) {
-                        UINFO(2, "Found hidden variable again!");
-                    }
+                    // if (varp.second) {
+                    //     UINFO(2, "Found hidden variable again!");
+                    // }
                     varp.second = false;
 
                     // CHECK: Does a VarScope already exist for the renamed variable?
@@ -115,7 +118,7 @@ class HypergraphRenameVisitor final : public VNVisitor {
                     }
 
                     if (existingVarscp) {
-                        UINFO(2, "Existing varscope!");
+                        // UINFO(2, "Existing varscope!");
                         nodep->varScopep(existingVarscp);
                     } else {
                         AstVarScope* const newVarscp = new AstVarScope{flp, scopep, varp.first};
@@ -180,7 +183,7 @@ bool sentreeNeedsCheck(AstSenTree* sentreep, std::unordered_map<AstVar*, std::pa
     sentreep->foreach([&senTreeVars](const AstNodeVarRef* refp) {
         // if (refp->varScopep()) {
         senTreeVars.insert(refp->varp());
-        UINFO(2, "Variable!!!" << refp->varp()->shortName());
+        // UINFO(2, "Variable!!!" << refp->varp()->shortName());
         // }
     });
 

@@ -63,6 +63,7 @@ module complex_parallel_design(
         if (reset) begin
             stage4_reg   <= 16'h0000;
             stage4_valid <= 1'b0;
+            $display("Test");
         end else begin
             if (stage1_valid) begin
                 stage4_reg   <= stage3_comb;

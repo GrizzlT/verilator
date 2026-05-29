@@ -39,9 +39,11 @@
 #include "V3Sched.h"
 #include "V3SenTree.h"
 #include "V3File.h"
+#include "V3InstrCount.h"
 #include "V3AstUserAllocator.h"
 #include "V3Ast.h"
 
+#include <memory>
 #include <string>
 #include <set>
 #include <unordered_set>
@@ -50,6 +52,89 @@
 #include <mtkahypar.h>
 
 VL_DEFINE_DEBUG_FUNCTIONS;
+
+
+class DSU {
+public:
+    uint32_t find(uint32_t x) {
+        auto it = parent.find(x);
+
+        if (it == parent.end()) {
+            parent[x] = x;
+            rank[x] = 0;
+            return x;
+        }
+
+        if (it->second != x)
+            it->second = find(it->second);
+
+        return it->second;
+    }
+
+    void unite(uint32_t a, uint32_t b) {
+        a = find(a);
+        b = find(b);
+
+        if (a == b)
+            return;
+
+        if (rank[a] < rank[b])
+            std::swap(a, b);
+
+        parent[b] = a;
+
+        if (rank[a] == rank[b])
+            ++rank[a];
+    }
+
+private:
+    std::unordered_map<uint32_t, uint32_t> parent;
+    std::unordered_map<uint32_t, uint32_t> rank;
+};
+
+void mergeGroups(
+    std::vector<std::unique_ptr<std::unordered_set<uint32_t>>>& fixedGroups)
+{
+    DSU dsu;
+
+    //
+    // Union all elements appearing in the same set
+    //
+    for (const auto& group : fixedGroups) {
+
+        if (group->empty())
+            continue;
+
+        auto it = group->begin();
+        uint32_t first = *it;
+        ++it;
+
+        for (; it != group->end(); ++it) {
+            dsu.unite(first, *it);
+        }
+    }
+
+    //
+    // Rebuild merged groups
+    //
+    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> merged;
+
+    for (const auto& group : fixedGroups) {
+        for (uint32_t v : *group) {
+            merged[dsu.find(v)].insert(v);
+        }
+    }
+
+    //
+    // Replace original vector
+    //
+    fixedGroups.clear();
+
+    for (auto& [_, group] : merged) {
+        fixedGroups.emplace_back(
+            std::make_unique<std::unordered_set<uint32_t>>(std::move(group)));
+    }
+}
 
 
 //***** Cloned functions to make this work somehow
@@ -1100,6 +1185,7 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
 
 
     ///// START OF HYPERGRAPH ALGORITHM ///////
+    uint64_t originalInstrCount = 0;
 
     std::unordered_set<const AstVarScope*> nbaReadWrites;
     {
@@ -1126,9 +1212,9 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
             }
         }
         UINFO(2, "Found " << nbaReadWrites.size() << " writes after reads");
-        for (const auto* it : nbaReadWrites) {
-            UINFO(2, it->name() << " is written after being read");
-        }
+        // for (const auto* it : nbaReadWrites) {
+        //     UINFO(2, it->name() << " is written after being read");
+        // }
     }
 
     // std::unordered_set<const AstVar*> nba_reads;
@@ -1209,36 +1295,24 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
     std::vector<OrderMoveVertex*> sinks;
     for (V3GraphVertex& vtx : moveGraph->vertices()) {
         OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+        originalInstrCount += V3InstrCount::count(mvtx.logicp()->nodep(), false);
         if (mvtx.outEmpty()) {
             sinks.emplace_back(&mvtx);
         }
     }
     UINFO(2, "Making cones based on " << sinks.size() << " sink vertices");
+    UINFO(2, "Original instruction count " << originalInstrCount);
 
     // Clear user pointer for cluster mapping
     moveGraph->userClearVertices();
     moveGraph->userClearEdges();
 
-    // assign weights to the graph
-    {
-        uint32_t impureCount = 0;
-        GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::FORWARD};
-        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
-            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
-            OrderLogicVertex* const logicp = mvtxp->logicp();
-            if (!deepPurityCheck(logicp->nodep())) {
-                impureCount += 1;
-                const_cast<OrderMoveVertex*>(mvtxp)->weight(100000); // we absolutely do not want impure nodes in our partitioning!!
-            }
-            // TODO: add critical path weight
-        }
-        // TODO: turn into warning
-        UINFO(0, "Encountered " << impureCount << " logic vertices with side-effects, this will deteriorate performance");
-    }
 
     // Keep track of which groups of sink ids exist in the graph
     std::vector<std::unique_ptr<std::unordered_set<uint32_t>>> clusterMappings;
-    std::unordered_map<std::unordered_set<uint32_t>*, uint32_t> weightMappings;
+    std::unordered_map<std::unordered_set<uint32_t>*, uint64_t> weightMappings;
+    // std::unordered_map<std::unordered_set<uint32_t>*, uint64_t> extraWeightMappings;
+    std::unordered_set<std::unordered_set<uint32_t>*> impureClusters;
     uint32_t edge_vertex_counts = 0;
     uint32_t coneCount = 0;
     for (OrderMoveVertex* seed : sinks) {
@@ -1322,33 +1396,57 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
                     parentVtx->userp(childCluster);
                 }
             }
-            weightMappings[childCluster] += mvtxp->weight();
-            // TODO: handle sink weights differently from cluster weights
         }
         UINFO(2, "Computed " << coneCount << " cones with " << clusterMappings.size() << " clusters");
+    }
+
+    // assign weights to the graph
+    {
+        uint32_t impureCount = 0;
+        for (V3GraphVertex& vtx : moveGraph->vertices()) {
+            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+            OrderLogicVertex* const logicp = mvtx.logicp();
+            std::unordered_set<uint32_t>* childCluster = static_cast<std::unordered_set<uint32_t>*>(mvtx.userp());
+            if (!deepPurityCheck(logicp->nodep(), false)) {
+                impureCount += 1;
+                // impureClusters.emplace(childCluster);
+            }
+            mvtx.weight(V3InstrCount::count(logicp->nodep(), false));
+            weightMappings[childCluster] += mvtx.weight();
+        }
+        UINFO(0, "Encountered " << impureCount << " logic vertices with side-effects, this will deteriorate performance");
+        UINFO(2, "Impure cluster count = " << impureClusters.size());
+    }
+
+    for (auto& it : clusterMappings) {
+        if (it->size() != 1) {
+            for (auto id : *it) {
+                weightMappings[clusterMappings[id].get()] += weightMappings[it.get()] / it->size();
+            }
+        }
     }
 
     // Build color map for visualization
     std::string colors[10] = { "crimson", "darkgoldenrod3", "cornsilk1", "deepskyblue", "chartreuse2", "forestgreen", "cyan"};
     std::unordered_map<const void*, std::string> colorMap;
 
-    {
-        GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::REVERSE};
-        while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
-            auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
-            OrderLogicVertex* const logicp = mvtxp->logicp();
-            uint32_t clusterCounter = 0;
-            for (auto& it : clusterMappings) {
-                if (it.get() == mvtxp->userp()) {
-                    // assign color of this cluster id to the corresponding vertices
-                    colorMap.emplace((void*)mvtxp, colors[clusterCounter]);
-                    break;
-                }
-                clusterCounter++;
-            }
-        }
-        moveGraph->dumpDotFile(v3Global.debugFilename("repcut_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
-    }
+    // {
+    //     GraphStreamUnordered sinkOrder{moveGraph.get(), GraphWay::REVERSE};
+    //     while (const V3GraphVertex* const vtxp = sinkOrder.nextp()) {
+    //         auto* mvtxp = static_cast<const OrderMoveVertex*>(vtxp);
+    //         OrderLogicVertex* const logicp = mvtxp->logicp();
+    //         uint32_t clusterCounter = 0;
+    //         for (auto& it : clusterMappings) {
+    //             if (it.get() == mvtxp->userp()) {
+    //                 // assign color of this cluster id to the corresponding vertices
+    //                 colorMap.emplace((void*)mvtxp, colors[clusterCounter]);
+    //                 break;
+    //             }
+    //             clusterCounter++;
+    //         }
+    //     }
+    //     moveGraph->dumpDotFile(v3Global.debugFilename("repcut_ordermt_movegraph_clusters") + ".dot", false, &colorMap);
+    // }
 
     {
         uint32_t checkCounter = 0;
@@ -1363,6 +1461,140 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         UINFO(2, "Count of move graph = " << moveGraph->vertices().size());
     }
 
+    {
+        for (V3GraphVertex& vtx : moveGraph->vertices()) {
+            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+            if (impureClusters.find(static_cast<std::unordered_set<uint32_t>*>(mvtx.userp())) == impureClusters.end()) {
+                if (!deepPurityCheck(mvtx.logicp()->nodep(), true)) {
+                    UINFO(2, "Found impure that was not marked in impureClusters!!");
+                }
+            }
+        }
+    }
+
+
+    // propagate impure edges to contraced hypergraph vertices;
+    {
+        uint32_t nodeCount = 0;
+        std::vector<std::unique_ptr<std::unordered_set<uint32_t>>> fixedGroups;
+        std::unordered_map<std::unordered_set<uint32_t>*, uint32_t> groupMappings;
+        std::unordered_map<uint32_t, uint32_t> coneMappings;
+        for (auto& it : impureClusters) {
+            bool found = false;
+            for (auto& group : fixedGroups) {
+                for (uint32_t sinkId : (*it)) {
+                    if (auto inGroup = group->find(sinkId); inGroup != group->end()) {
+                        group->insert(it->begin(), it->end());
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    break;
+                }
+            }
+            if (!found) {
+                fixedGroups.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(*it));
+            }
+        }
+
+        mergeGroups(fixedGroups);
+        for (auto& group : fixedGroups) {
+            groupMappings.emplace(group.get(), nodeCount++);
+        }
+
+        for (int i = 0; i < coneCount; ++i) {
+            bool found = false;
+            for (auto& group : fixedGroups) {
+                if (auto inGroup = group->find(i); inGroup != group->end()) {
+                    coneMappings.emplace(i, groupMappings[group.get()]);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                coneMappings.emplace(i, nodeCount++);
+            }
+        }
+
+        UINFO(2, "Node count = " << nodeCount);
+        UINFO(2, "Computed " << fixedGroups.size() << " groups of impure sinks");
+
+        // for (auto& group : fixedGroups) {
+        //     UINFO(2, "Group maps to " << groupMappings[group.get()]);
+        //     for (uint32_t id : *group) {
+        //         UINFO(2, "    includes " << id);
+        //     }
+        // }
+
+        std::vector<std::unique_ptr<std::unordered_set<uint32_t>>> newClusterMappings;
+        std::unordered_map<std::unordered_set<uint32_t>*, uint64_t> newWeightMappings;
+        uint32_t new_edge_vertex_counts = 0;
+
+        std::unordered_map<std::unordered_set<uint32_t>*, std::unordered_set<uint32_t>*> oldToNewClusters;
+
+        std::unordered_set<uint32_t> tmpSet;
+        for (auto& it : clusterMappings) {
+            tmpSet.clear();
+            for (uint32_t id : *it) {
+                tmpSet.emplace(coneMappings[id]);
+            }
+
+            bool found = false;
+            for (auto& newCluster : newClusterMappings) {
+                if (newCluster->size() == tmpSet.size()) {
+                    bool checked = true;
+                    for (uint32_t id : tmpSet) {
+                        if (auto inGroup = newCluster->find(id); inGroup == newCluster->end()) {
+                            checked = false;
+                            break;
+                        }
+                    }
+                    if (checked) {
+                        found = true;
+                        oldToNewClusters.emplace(it.get(), newCluster.get());
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                if (tmpSet.size() > 1) {
+                    new_edge_vertex_counts += tmpSet.size();
+                }
+                newClusterMappings.emplace_back(std::make_unique<std::unordered_set<uint32_t>>(tmpSet));
+                oldToNewClusters.emplace(it.get(), newClusterMappings.back().get());
+            }
+        }
+        UINFO(2, "Mapped " << clusterMappings.size() << " to " << oldToNewClusters.size() << " clusters");
+
+        for (auto& it : clusterMappings) {
+            newWeightMappings[oldToNewClusters[it.get()]] += weightMappings[it.get()];
+        }
+
+        for (V3GraphVertex& vtx : moveGraph->vertices()) {
+            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+            mvtx.userp(oldToNewClusters[static_cast<std::unordered_set<uint32_t>*>(mvtx.userp())]);
+        }
+
+        clusterMappings = std::move(newClusterMappings);
+        weightMappings = std::move(newWeightMappings);
+        coneCount = nodeCount;
+        edge_vertex_counts = new_edge_vertex_counts;
+    }
+
+    {
+        for (V3GraphVertex& vtx : moveGraph->vertices()) {
+            OrderMoveVertex& mvtx = static_cast<OrderMoveVertex&>(vtx);
+            std::unordered_set<uint32_t>* cluster = static_cast<std::unordered_set<uint32_t>*>(mvtx.userp());
+            if (!deepPurityCheck(mvtx.logicp()->nodep(), false) && cluster->size() != 1) {
+                UINFO(2, "Found impure cluster that is not contracted to one!");
+                for (uint32_t id : *cluster) {
+                    UINFO(2, "    id " << id);
+                }
+            }
+        }
+    }
+
     UINFO(2, "Starting on hypergraph stuff");
 
     // Here we partition the hypergraph
@@ -1371,7 +1603,7 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         mt_kahypar_error_t error{};
 
         const mt_kahypar_partition_id_t k = std::min(((int)coneCount), v3Global.opt.threads());
-        UINFO(2, "Splitting into " << k << " blocks (" << (clusterMappings.size() - sinks.size()) << " hyperedges)");
+        UINFO(2, "Splitting into " << k << " blocks (" << (clusterMappings.size() - coneCount) << " hyperedges)");
 
         // Initialize
         mt_kahypar_initialize(
@@ -1393,10 +1625,15 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         mt_kahypar_set_context_parameter(context, VERBOSE, "1", &error);
         UASSERT(status == SUCCESS, "Could not enable kahypar logging: " << error.msg);
 
-        const mt_kahypar_hypernode_id_t num_vertices = sinks.size();
+        const mt_kahypar_hypernode_id_t num_vertices = coneCount;
         std::unique_ptr<mt_kahypar_hypernode_weight_t[]> hypernode_weights = std::make_unique<mt_kahypar_hypernode_weight_t[]>(num_vertices);
-        std::fill(hypernode_weights.get(), hypernode_weights.get() + num_vertices, 1);
-        const mt_kahypar_hyperedge_id_t num_edges = clusterMappings.size() - sinks.size();
+        for (auto& it : clusterMappings) {
+            if (it->size() == 1) {
+                hypernode_weights[*(it->begin())] = weightMappings[it.get()];
+            }
+        }
+        // std::fill(hypernode_weights.get(), hypernode_weights.get() + num_vertices, 1);
+        const mt_kahypar_hyperedge_id_t num_edges = clusterMappings.size() - coneCount;
 
         std::unique_ptr<mt_kahypar_hyperedge_weight_t[]> hyperedge_weights = std::make_unique<mt_kahypar_hyperedge_weight_t[]>(num_edges);
 
@@ -1411,7 +1648,7 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         uint32_t edge = 0;
         // skip sink ids and iterate over the clusters with more than 1 sink id
         for (auto it = std::next(clusterMappings.begin(), coneCount); it != clusterMappings.end(); ++it) {
-            hyperedge_weights[edge] = weightMappings[(*it).get()];
+            hyperedge_weights[edge] = weightMappings[(*it).get()]; // + extraWeightMappings[(*it).get()];
             for (auto clusterIdx : *(*it).get()) {
                 hyperedges[edge_index_counter] = clusterIdx;
                 ++edge_index_counter;
@@ -1468,6 +1705,9 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         }
     }
 
+    uint64_t replicatedInstrCount = 0;
+    uint64_t totalReplicatedInstrCount = 0;
+
     // clone vertices into partitions
     UINFO(2, "Start cloning...");
     uint32_t cloneCount = 0;
@@ -1491,12 +1731,17 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
             if (partition_ids.size() > 1) {
                 cloneCount += 1;
                 // UINFO(2, "Oop, Needs splitting!!");
-                if (!deepPurityCheck(logicp->nodep())) {
+                if (!deepPurityCheck(logicp->nodep(), true)) {
                     // log impure nodes verbose!!
                     UINFO(0, "IMPURE DETECTED ON PARTITION EDGE!");
+                    for (uint32_t id : partition_ids) {
+                        UINFO(2, "   both on partition " << id);
+                    }
                 } else {
+                    replicatedInstrCount += V3InstrCount::count(logicp->nodep(), false);
                     for (auto it = std::next(partition_ids.begin(), 1); it != partition_ids.end(); ++it) {
                         int partitionId = *it;
+                        totalReplicatedInstrCount += V3InstrCount::count(logicp->nodep(), false);
                         // deep clone AST (ignore impure nodes)
                         AstNode* clonedLogic = logicp->nodep()->cloneTreePure(false);
                         // walk up tree to previous AstActive
@@ -1548,7 +1793,7 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
             }
         }
     }
-    moveGraph->dumpDotFile(v3Global.debugFilename("repcut_cloned_tree_before_renaming") + ".dot", false, &colorMap);
+    // moveGraph->dumpDotFile(v3Global.debugFilename("repcut_cloned_tree_before_renaming") + ".dot", false, &colorMap);
     UINFO(2, moveGraph->vertices().size() << " vertices in new graph after cloning " << cloneCount << " vertices");
 
 
@@ -1580,9 +1825,9 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
             }
         }
         UINFO(2, "There are " << coneVarCounter.size() << " problematic varScopes");
-        for (auto it : coneVarCounter) {
-            UINFO(2, it.first->name() << " will cause a data race");
-        }
+        // for (auto it : coneVarCounter) {
+        //     UINFO(2, it.first->name() << " will cause a data race");
+        // }
     }
 
     std::unordered_map<int, std::unordered_map<AstVar*, std::pair<AstVar*, bool>>> varMappings;
@@ -1620,11 +1865,11 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
 
             // merge renaming info with all parents' renaming data
             if (infop->isClone()) {
-                UINFO(2, "Next CLONE!");
+                // UINFO(2, "Next CLONE!");
                 // create new AstSenTree or reference existing
                 HypergraphRenameVisitor visitor{mvtxp->logicp()->nodep(), infop->partitionId(), true, &mapping};
             } else {
-                UINFO(2, "Next ORIG");
+                // UINFO(2, "Next ORIG");
                 // simply check with parent to see which variables got renamed
                 if (mapping.size() > 0) {
                     // UINFO(2, "Change detected!");
@@ -1634,6 +1879,10 @@ void V3OrderHyperGraph::repcut(AstNetlist* netlistp, V3Sched::LogicClasses& logi
         }
     }
     UINFO(2, "Done editing AST");
+
+    UINFO(2, "Started with an estimate of " << originalInstrCount << " instructions");
+    UINFO(2, "Performed replication of an estimated " << replicatedInstrCount << " instructions");
+    UINFO(2, "Total replication cost is estimated to be " << totalReplicatedInstrCount << " instructions");
 
     // TODO: check for original AstAlways to have changed AstSenTree -> important!!
 

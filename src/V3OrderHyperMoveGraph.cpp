@@ -37,11 +37,12 @@ OrderMoveDomScope::DomScopeMap OrderMoveDomScope::s_dsMap;
 // OrderMoveVertex implementation
 
 OrderMoveVertex::OrderMoveVertex(OrderMoveGraph& graph, OrderLogicVertex* lVtxp,
-                                 const AstSenTree* domainp, uint32_t weight) VL_MT_DISABLED
+                                 const AstSenTree* domainp, uint32_t weight, bool impure) VL_MT_DISABLED
     : V3GraphVertex{&graph},
       m_logicp{lVtxp},
       m_domScope{OrderMoveDomScope::getOrCreate(domainp, lVtxp ? lVtxp->scopep() : nullptr)},
-      m_weight{weight} {
+      m_weight{weight},
+      m_impure{impure} {
     UASSERT_OBJ(!lVtxp || lVtxp->domainp() == domainp, lVtxp, "Wrong domain for Move vertex");
 }
 
